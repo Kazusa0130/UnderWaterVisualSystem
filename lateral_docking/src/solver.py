@@ -3,6 +3,7 @@ import yaml
 import numpy as np
 from itertools import combinations
 from config import *
+from corner_refinement import validate_rectangular_geometry
 
 
 class Solver:
@@ -28,13 +29,16 @@ class Solver:
         ])
         self.tvec = None
         self.rvec = None
-        # Mode semantics (public, mainly for visualization/CSV):
-        #   0 = PnP (4-point or 5-point)
-        #   1 = traditional feature tracking (track_mode=1)
+        # Always 0 (PnP, 4-point or 5-point); set by solver().  The near layer
+        # (near_range.py) does not use the Solver, and main.py's serial/CSV
+        # mode field is independent of this attribute.
         self.mode = 0
         self._pnp_num_points = 0  # internal: 4 or 5, for diagnostics/viz only
         self._last_reproj_error = None
         self._last_num_candidates = 0  # diagnostic: survivors after gate
+        # (5, 2) image points in model order (TL, TR, BR, BL, centre) chosen by
+        # the last five-point search; None when that search did not succeed.
+        self.last_points = None
 
     def _is_pose_physically_valid(
         self,
@@ -71,33 +75,30 @@ class Solver:
         """Solves PnP with the given image points.
 
         Automatically selects 4-point or 5-point mode based on the number
-        of detected points.
+        of candidate points.
 
         Args:
-            points: List of (x, y) pixel coordinates. For 5-point mode the
-                expected order is ``[corner0, corner1, corner2, corner3, center]``.
+            points: List of (x, y) pixel coordinates of the real target's
+                spots, mirror points already removed. Exactly four points are
+                solved as the four corners. Five or more go to
+                :meth:`_solve_pnp_5p_search`, which needs neither a labelled
+                centre LED nor any particular order.
 
         Returns:
             Tuple of (success, rvec, tvec).
         """
         target_points = []
         self.mode = 0  # PnP mode
+        self.last_points = None
         if len(points) == 4:
             self._pnp_num_points = 4
             target_points = points
             success, rvec, tvec = self.solve_pnp(target_points)
-        elif len(points) == 5:
+        elif len(points) >= 5:
+            # The centre LED is not picked by a rule (point_selector); the PnP
+            # fit decides which points to use and how they map to the model.
             self._pnp_num_points = 5
-            target_points = points
-            success, rvec, tvec = self._solve_pnp_5p(target_points)
-        elif len(points) > 5:
-            # Defensive: reduce to the best 4 corners + 1 center.
-            self._pnp_num_points = 5
-            target_points = self._select_best_five(points)
-            if target_points is None or len(target_points) != 5:
-                print("Unable to reduce >5 points to a valid 5-point set.")
-                return False, None, None
-            success, rvec, tvec = self._solve_pnp_5p(target_points)
+            success, rvec, tvec = self._solve_pnp_5p_search(points)
         else:
             print("Not enough points for PnP (need at least 4).")
             return False, None, None
@@ -177,6 +178,109 @@ class Solver:
         # gives a clockwise ordering when plotted in image coordinates.
         ordered = pts[np.argsort(angles)]
         return ordered
+
+    def _five_point_hypotheses(self, five):
+        """Yield every reading of five image points as (TL, TR, BR, BL, centre).
+
+        Which point is the centre LED is not decided beforehand: each of the
+        five is tried as the centre in turn. The other four are ordered
+        clockwise around their centroid and each of the four cyclic starting
+        corners is tried, so a rolled target is covered as well. A reading
+        whose corner quadrilateral fails the geometry check (``GEOMETRY_*`` in
+        ``config.py``) is skipped.
+
+        Args:
+            five: ``(5, 2)`` array of image points.
+
+        Yields:
+            ``(5, 2)`` arrays ordered like ``self.obj_points_5``.
+        """
+        for ci in range(5):
+            corners = np.delete(five, ci, axis=0)
+            middle = corners.mean(axis=0)
+            angles = np.arctan2(corners[:, 1] - middle[1], corners[:, 0] - middle[0])
+            corners = corners[np.argsort(angles)]
+            if GEOMETRY_REJECT_INVALID and not validate_rectangular_geometry(
+                corners,
+                min_area=GEOMETRY_MIN_AREA_PX2,
+                max_aspect_ratio=GEOMETRY_MAX_ASPECT_RATIO,
+                min_angle_deg=GEOMETRY_MIN_ANGLE_DEG,
+            ):
+                continue
+            for start in range(4):
+                yield np.vstack([np.roll(corners, -start, axis=0), five[ci]])
+
+    def _solve_pnp_5p_search(self, points):
+        """Five-point PnP that lets the fit choose the five points.
+
+        The centre LED is not picked by a rule. Every set of five candidate
+        points, and for each set every reading of which point is the centre and
+        which corner is top-left (:meth:`_five_point_hypotheses`), is fed to
+        ``cv2.solvePnP`` (SQPnP). The reading with the smallest mean
+        reprojection error gives the pose and the final five points.
+
+        A reading is only considered if it passes the depth/range gate and
+        ``REPROJ_ERROR_THRESHOLD``, and the best of those wins. If
+        ``MIRROR_MAX_ABS_ROLL_DEG`` is set and the winner's |roll| is larger,
+        the search fails: the mirror image of the target fits as well as a real
+        target rolled by 180 deg, so an upside-down best fit means the points
+        are a reflection. The next-best reading is deliberately not used
+        instead. The upright readings of a reflection are mislabelled fits,
+        and their error can still pass the (loose) ``REPROJ_ERROR_THRESHOLD``.
+
+        Args:
+            points: Candidate ``(x, y)`` points of the real target (at least
+                five). If there are more than ``SPOT_MAX_CANDIDATES``, only the
+                bottom-most ones are used, as in the original ``sort_points_``.
+
+        Returns:
+            Tuple of (success, rvec, tvec). On success ``self.last_points``
+            holds the five image points in model order, ``_last_reproj_error``
+            their mean error and ``_last_num_candidates`` the number of
+            readings that passed the depth and error gates.
+        """
+        pts = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        self.last_points = None
+        self._last_reproj_error = None
+        self._last_num_candidates = 0
+        if len(pts) < 5:
+            return False, None, None
+        max_points = max(5, int(SPOT_MAX_CANDIDATES))
+        if len(pts) > max_points:
+            pts = pts[np.argsort(-pts[:, 1], kind="stable")[:max_points]]
+
+        fits = []
+        for subset in combinations(range(len(pts)), 5):
+            for ordered in self._five_point_hypotheses(pts[list(subset)]):
+                ok, rvec, tvec = cv2.solvePnP(
+                    self.obj_points_5,
+                    ordered,
+                    self.intrinsic_matrix,
+                    self.dist_coeffs,
+                    flags=cv2.SOLVEPNP_SQPNP,
+                )
+                if not ok or not self._is_pose_physically_valid(tvec):
+                    continue
+                err = self._compute_reprojection_error(
+                    self.obj_points_5, ordered, rvec, tvec
+                )
+                if REPROJ_ERROR_THRESHOLD is not None and err > REPROJ_ERROR_THRESHOLD:
+                    continue
+                fits.append((err, rvec, tvec, ordered))
+        self._last_num_candidates = len(fits)
+        if not fits:
+            return False, None, None
+
+        err, rvec, tvec, ordered = min(fits, key=lambda fit: fit[0])
+        if MIRROR_MAX_ABS_ROLL_DEG is not None:
+            roll = self.get_camera_pose_euler_in_target_frame(rvec, tvec)[2]
+            if abs(np.degrees(roll)) > MIRROR_MAX_ABS_ROLL_DEG:
+                return False, None, None
+        self.rvec = rvec.flatten()
+        self.tvec = tvec.flatten()
+        self._last_reproj_error = err
+        self.last_points = ordered
+        return True, self.rvec, self.tvec
 
     def _solve_pnp_5p(self, target_points):
         points = self.sort_points_(target_points)
@@ -715,59 +819,3 @@ class Solver:
         rvec_out, _ = cv2.Rodrigues(R_cam_out)
 
         return rvec_out.flatten(), tvec_out.flatten(), roll, pitch, yaw
-
-    # ------------------------------------------------------------------
-    # Threshold-fallback pose recovery (close-range PnP failure).
-    # ------------------------------------------------------------------
-    def solve_fallback_from_centroid(
-        self,
-        image_center: tuple[float, float],
-        target_center: tuple[float, float],
-        target_area_px: float,
-        image_size: tuple[int, int],
-        physical_area_m2: float,
-    ) -> tuple[bool, np.ndarray | None, np.ndarray | None]:
-        """Estimate camera position from a single blob centroid + area.
-
-        Used when YOLO/PnP fails at close range but a bright target blob is
-        still visible.  The method assumes the target is roughly fronto-parallel
-        and uses the pinhole projection of a known physical area to estimate
-        depth, then backs out lateral/vertical offsets from the centroid shift.
-
-        Args:
-            image_center: ``(cx, cy)`` optical center in pixels.
-            target_center: ``(tx, ty)`` target centroid in pixels.
-            target_area_px: Projected area of the target blob in pixels².
-            image_size: ``(width, height)`` of the image.
-            physical_area_m2: Known physical area of the target in m².
-
-        Returns:
-            ``(success, tvec_cam, rvec_cam)``.  ``tvec_cam`` is the camera
-            position in the docking output frame O.  ``rvec_cam`` is returned
-            as ``None`` because orientation cannot be estimated from a single
-            blob.  ``success`` is False when the area is non-positive or the
-            recovered depth is outside the configured gate.
-        """
-        if target_area_px <= 0 or physical_area_m2 <= 0:
-            return False, None, None
-
-        fx = self.intrinsic_matrix[0, 0]
-        fy = self.intrinsic_matrix[1, 1]
-        f_avg = (fx + fy) * 0.5
-
-        # Depth from area ratio (fronto-parallel approximation).
-        z = f_avg * np.sqrt(physical_area_m2 / target_area_px)
-        if not self._is_pose_physically_valid(np.array([0.0, 0.0, z])):
-            return False, None, None
-
-        cx, cy = image_center
-        tx, ty = target_center
-        dx_px = tx - cx
-        dy_px = ty - cy
-
-        # Output frame O: X-left, Y-down, Z-toward-camera.
-        x_out = -(dx_px / fx) * z
-        y_out = (dy_px / fy) * z
-        tvec_out = np.array([x_out, y_out, z], dtype=float)
-
-        return True, None, tvec_out

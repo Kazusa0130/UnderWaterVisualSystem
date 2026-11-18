@@ -16,7 +16,6 @@ _config.DEBUG = False
 _config.SAVE_OUTPUT = False
 _config.SERIAL_ENABLED = False
 _config.ENABLE_LIVE_VIZ = False
-_config.TRACK_MODE = 0
 
 import main
 
@@ -68,13 +67,7 @@ def limited_main(max_frames: int = 30):
 
 
 if __name__ == "__main__":
-    mode = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    _config.TRACK_MODE = mode
-    import main
-
-    # main.py binds config values at import time; patch the local copy for
-    # this smoke test.
-    main.TRACK_MODE = mode
-    print(f"Smoke test: track_mode={mode}, 30 frames")
-    limited_main(30)
+    frames = int(sys.argv[1]) if len(sys.argv) > 1 else 30
+    print(f"Smoke test: {frames} frames")
+    limited_main(frames)
     print("Smoke test passed.")

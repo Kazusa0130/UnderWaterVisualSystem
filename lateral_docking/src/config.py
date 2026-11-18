@@ -1,7 +1,8 @@
 MODEL_PATH = "./lateral_docking/models/best_0813.pt"
-# VIDEO_PATH = "./lateral_docking/videos/rawdata_14_cut1.avi"
-VIDEO_PATH = "./lateral_docking/videos/2026_0812/data8.mp4"# VIDEO_PATH = 0
-CONFIG_PATH = "./lateral_docking/config/stereo_camera_npu_0813/camera_parameters.yaml"
+VIDEO_PATH = "./lateral_docking/videos/2026_0812/data8.mp4"
+# VIDEO_PATH = "./lateral_docking/videos/2026_1019/data0.avi"# VIDEO_PATH = 0
+# VIDEO_PATH = 0
+CONFIG_PATH = "./lateral_docking/config/stereo_camera_npu_1019/camera_parameters.yaml"
 SAVE_PATH = "./lateral_docking/outputs/"
 
 DEBUG = True
@@ -18,12 +19,15 @@ FLIP = 1 # 传感器安装带来的倒置问题
 YOLO_CORNER_CLASS_ID = 0   # 四个角点的类别 ID
 YOLO_CENTER_CLASS_ID = 1   # 中心光点的类别 ID
 
-MIRROR_MODULE = 0 # 0: 不剔除镜像点, 1: 剔除镜像点
-
-# 4 点 PnP 模式下是否显示完整的位姿可视化（旋转轴 + Yaw/Pitch/Roll）
-# True:  4 点模式与 5 点模式一样显示完整位姿（旋转轴、姿态角、平移量）
-# False: 4 点模式仅显示 X/Y/Z 平移量（原有行为）
-SHOW_ROTATION_FOR_4POINT = True
+# ---------------------------------------------------------------------------
+# 光点特征提取（detect.py）与镜像点剔除
+# ---------------------------------------------------------------------------
+# 水面/墙面会把目标 LED 阵列反射成第二组光点（倒影位于真实目标上方，即图像 y 更小）。
+MIRROR_MODULE = 1  # 0: 不剔除镜像点, 1: 剔除镜像点（保留图像最下方的一组光点，与原 sort_points_ 规则一致）
+SPOT_MAX_CANDIDATES = 6          # 参与五点假设搜索的最大候选光点数（每多一个点，PnP 次数约增加 4~5 倍）
+SPOT_CLUSTER_EDGE_FACTOR = 2.5   # 光点分组：最小生成树中长于 (该倍数 x 中位边长) 的连线视为组间距离
+SPOT_CLUSTER_MIN_EDGE_PX = 15.0  # 光点分组：切分阈值下限（像素）
+MIRROR_MAX_ABS_ROLL_DEG = 90.0   # 五点解的 |roll| 超过该值视为倒影（目标上下颠倒）而丢弃；None 表示不检查
 
 # ---------------------------------------------------------------------------
 # 角点几何校验（论文 4.3 节：SVM 替换为几何约束）
@@ -57,42 +61,27 @@ REPROJ_ERROR_THRESHOLD = 50.0    # 像素，重投影误差超过此阈值判为
 
 
 # ---------------------------------------------------------------------------
-# 传统光斑检测参数（track_mode=1）
+# 远/近两层输出（near_range.py）：每帧只调用一次 detect.py，两层共用其光点
 # ---------------------------------------------------------------------------
-THRESH_FALLBACK_PARAMS = {
-    "brightness_thresh": 250,
-    "halo_hue_range": (69, 89),
-    "halo_sat_thresh": 60,
-    "halo_val_thresh": 60,
-    "min_area": 1122,
-    "max_area": 11941,
-    "min_circularity": 0.0,
-    "max_aspect_ratio": 5.0,
-    "morph_kernel_size": 3,
-    "core_shrink_factor": 0.62,
-    "core_dominant": True,
-    "halo_overlap_ratio_thresh": 0.0,
-}
+# 远处（mode = 0）：五点 PnP 搜索，输出相机在目标坐标系 O 下的位姿 [x, y, z, roll, pitch, yaw]（米、度）。
+#   只有 4 个光点时不再解 4 点 PnP：光点没有类别，4 个点常是"3 个角点 + 中心灯"，按 4 角点解出的位姿是错的。
+# 近处（mode = 1）：逐帧由两个门控决定，两者都满足才输出近处结果，否则该帧照常走远处：
+#   1. 五点门控：本帧五点 PnP 没有解出，且之前已连续 LOST_FRAMES_BEFORE_NEAR 帧没有解出；
+#      只要某帧五点解出，该帧就输出五点位姿（mode = 0）。
+#   2. 距离门控：最近一个被采纳的五点解距离（O 系 Z）小于 CLOSE_DISTANCE_THRESHOLD_M。
+#      采纳条件：重投影误差不超过 CLOSE_POSE_MAX_REPROJ_PX，且距离与上一个这样的解相差不超过 CLOSE_POSE_MAX_JUMP（相对值），
+#      以剔除反光/池灯较多时偶发的跳变错误解。
+#   近处跟踪图像中心处的光点，输出 [dx, dy, z, 0, 0, 0]：
+#     dx, dy = 光点坐标 - 图像中心，单位像素（x 向右、y 向下为正）
+#     z      = sqrt(K / 光点面积)，单位米；光点面积为 detect.py 的亮核像素数
+#   mode 可能逐帧在 0、1 之间切换，下位机按 mode 区分单位（0：米/度，1：像素/米）。
+CLOSE_DISTANCE_THRESHOLD_M = 1.0     # 距离门控（m）：最近一个被采纳的五点解距离小于此值时打开
+CLOSE_POSE_MAX_JUMP = 0.3            # 被采纳的五点解与上一个相比距离的最大相对变化（0.3 = 30%）
+CLOSE_POSE_MAX_REPROJ_PX = 10.0      # 被采纳的五点解的最大重投影误差（px），误差大的多是错误对应
+LOST_FRAMES_BEFORE_NEAR = 5          # 五点门控：连续多少帧没有五点解后（从下一帧起）才输出近处结果
+NEAR_TRACK_GATE_PX = 25.0            # 被跟踪光点相邻两帧的最大位移（px）；超出则重新取最靠近图像中心的光点
+NEAR_AREA_RATIO = None               # 上式中的 K（px*m^2）；None：取最近一个被采纳的近处五点解上被跟踪光点的 面积 x z^2
 
-# ---------------------------------------------------------------------------
-# 阈值 fallback 位姿恢复参数
-# ---------------------------------------------------------------------------
-# 目标物理面积（m^2），用于从像素面积估算深度
-THRESH_FALLBACK_TARGET_PHYSICAL_AREA_M2 = OBJ_WIDTH * OBJ_LENGTH
-FALLBACK_ANGLE_FILL_VALUE = 0.0      # fallback 无法估计角度时填充的值
-
-# ---------------------------------------------------------------------------
-# 自动切换到传统跟踪的策略
-# ---------------------------------------------------------------------------
-# 当 YOLO+PnP 近距离解算成功后目标丢失，自动切到传统光斑跟踪并一直保持。
-AUTO_SWITCH_TO_TRADITIONAL = True      # 是否启用自动切换
-CLOSE_DISTANCE_THRESHOLD_M = 2.0       # 有效距离小于此值时标记条件1
-LOST_FRAMES_BEFORE_TRADITIONAL = 5     # 条件1成立后连续丢失多少帧切换到传统跟踪
-
-# ---------------------------------------------------------------------------
-# 跟踪模式（与 CLAUDE.md 对齐）
-# ---------------------------------------------------------------------------
-TRACK_MODE = 0  # 0: YOLO + PnP; 1: 传统光斑特征提取（最大面积）
-ENABLE_TRACK_MODE_COLUMN = False     # CSV 是否附加 track_mode 列（兼容旧格式）
+ENABLE_TRACK_MODE_COLUMN = False     # CSV 是否附加 mode 列（0 = 五点位姿，1 = 近处；近处行的 x/y 为像素）
 
 

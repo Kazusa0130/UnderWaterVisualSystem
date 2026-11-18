@@ -4,14 +4,13 @@ import time
 import sys
 import threading
 
-from detector import ObjectDetector
+from near_range import NearRangeTracker
+from spot_detector import SpotDetector
 from solver import Solver
 from tools import count_files_in_directory
 from pose_viz_live import LivePoseVisualizer
-from traditional_detector import TraditionalFeatureDetector
 from config import (
     DEBUG,
-    MODEL_PATH,
     VIDEO_PATH,
     CONFIG_PATH,
     SAVE_PATH,
@@ -19,28 +18,36 @@ from config import (
     FLIP,
     OBJ_WIDTH,
     OBJ_LENGTH,
-    SHOW_ROTATION_FOR_4POINT,
     SERIAL_ENABLED,
     SERIAL_PORT,
     SERIAL_BAUD,
     ENABLE_LIVE_VIZ,
     LIVE_VIZ_BACKEND,
     LIVE_VIZ_FPS,
-    THRESH_FALLBACK_PARAMS,
-    THRESH_FALLBACK_TARGET_PHYSICAL_AREA_M2,
-    FALLBACK_ANGLE_FILL_VALUE,
-    AUTO_SWITCH_TO_TRADITIONAL,
     CLOSE_DISTANCE_THRESHOLD_M,
-    LOST_FRAMES_BEFORE_TRADITIONAL,
-    TRACK_MODE,
+    CLOSE_POSE_MAX_JUMP,
+    CLOSE_POSE_MAX_REPROJ_PX,
+    LOST_FRAMES_BEFORE_NEAR,
+    NEAR_TRACK_GATE_PX,
+    NEAR_AREA_RATIO,
     ENABLE_TRACK_MODE_COLUMN,
 )
 
+# ``mode`` field of the serial message and the CSV.
+MODE_FAR = 0   # five-point PnP pose: meters and degrees in output frame O
+MODE_NEAR = 1  # near layer: [dx_px, dy_px, z_m, 0, 0, 0]
 
-# Global auto-switch state.  Index 0: close-distance condition satisfied;
-# index 1: enough consecutive lost frames -> switch to traditional tracking.
-_switch_state = [False, False]
-_lost_frame_count = 0
+
+def build_near_tracker() -> NearRangeTracker:
+    """Near-layer state machine configured from ``config.py``."""
+    return NearRangeTracker(
+        close_distance_m=CLOSE_DISTANCE_THRESHOLD_M,
+        max_jump=CLOSE_POSE_MAX_JUMP,
+        lost_frames=LOST_FRAMES_BEFORE_NEAR,
+        max_reproj_px=CLOSE_POSE_MAX_REPROJ_PX,
+        gate_px=NEAR_TRACK_GATE_PX,
+        area_ratio=NEAR_AREA_RATIO,
+    )
 
 
 def visualize_frame(
@@ -69,8 +76,8 @@ def visualize_frame(
             serial/CSV output. When None, the legacy camera-frame decomposition
             is shown.
         mode: Point-mode hint for diagnostics, 0 for 4-point PnP and 1 for
-            5-point PnP.  Does not affect drawing when ``rvec``/``tvec`` are
-            None (fallback / track_mode=1 use text-only overlay).
+            5-point PnP.  Nothing is drawn when ``rvec``/``tvec`` are None
+            (the near layer draws its own overlay, ``NearRangeTracker.draw``).
 
     Returns:
         Output frame with pose information drawn.
@@ -141,32 +148,17 @@ def visualize_frame(
                     cv2.LINE_AA,
                 )
 
-    elif pose_text is not None:
-        # Text-only overlay for fallback / track_mode=1 where no target-frame
-        # rotation/translation is available (rvec/tvec are None).
-        x_t, y_t, z_t, roll_deg, pitch_deg, yaw_deg = pose_text
-        cv2.putText(out_frame, f"Yaw: {yaw_deg:.2f}", (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        cv2.putText(out_frame, f"Pitch: {pitch_deg:.2f}", (20, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-        cv2.putText(out_frame, f"Roll: {roll_deg:.2f}", (20, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
-        cv2.putText(out_frame, f"X: {x_t:.2f}m", (20, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        cv2.putText(out_frame, f"Y: {y_t:.2f}m", (20, 155), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-        cv2.putText(out_frame, f"Z: {z_t:.2f}m", (20, 185), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
-
     return out_frame
 
 
 def main() -> None:
     """Main processing loop."""
-    global _switch_state, _lost_frame_count
-    # Reset auto-switch state at the start of each run.
-    _switch_state = [False, False]
-    _lost_frame_count = 0
-
-    # Only load the YOLO model when track_mode=0 (YOLO+PnP).
-    detector: ObjectDetector | None = None
-    if TRACK_MODE == 0:
-        detector = ObjectDetector(model_path=MODEL_PATH, debug=DEBUG)
-    traditional_detector = TraditionalFeatureDetector(params=THRESH_FALLBACK_PARAMS)
+    # The only detector: detect.py light spots + mirror removal.  The far layer
+    # (five-point PnP) and the near layer both use its spots.  It is pure
+    # OpenCV/numpy, so no model or GPU is needed.
+    detector = SpotDetector(debug=DEBUG)
+    near = build_near_tracker()  # fresh gate state for every run
+    prev_mode = MODE_FAR
     solver = Solver(
         config_path=CONFIG_PATH, obj_width=OBJ_WIDTH, obj_length=OBJ_LENGTH
     )
@@ -176,7 +168,9 @@ def main() -> None:
         cap.set(cv2.CAP_PROP_FPS, 20)
         cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 1)
         cap.set(cv2.CAP_PROP_EXPOSURE, 100)
-
+    elif sys.platform.startswith("win"):
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.0)
+        cap.set(cv2.CAP_PROP_EXPOSURE, -6.5)  # Adjust as needed for your camera
     raw_data_count, output_data_count, traj_data_count = (
         count_files_in_directory(SAVE_PATH)
     )
@@ -206,8 +200,9 @@ def main() -> None:
         if ENABLE_TRACK_MODE_COLUMN:
             header += ",mode"
         traj_file.write(header + "\n")
-        # x,y,z in meters; yaw,pitch,roll in degrees (output frame O);
-        # mode: effective_track_mode (0=YOLO+PnP, 1=traditional, may switch at runtime).
+        # mode 0: x,y,z in meters, yaw,pitch,roll in degrees (output frame O).
+        # mode 1 (near layer): x,y = tracked spot minus image centre in pixels,
+        # z in meters, angles 0.
 
     if not cap.isOpened():
         print("Unable to open video:", VIDEO_PATH)
@@ -249,228 +244,136 @@ def main() -> None:
                 # coordinates. Flipping is only applied to the display/output.
                 left = cv2.flip(frame[:, 640:1280, :], -1)
             else:
-                left = frame
+                left = frame[:, 0:640 :]
 
             if SAVE_OUTPUT and raw_data_out is not None:
                 # Flip for display if configured.
                 raw_data_out.write(cv2.flip(left, -1) if FLIP else left)
 
-            # Pose state.
+            # One detect.py pass per frame; the far and the near layer both
+            # use its spots.
+            detector.detect(left)
+            image_size = (left.shape[1], left.shape[0])
             out_frame = left.copy()
             rvec = tvec = None
             rvec_cam = tvec_cam = None
             roll = pitch = yaw = None
-            is_valid = False
-            trad_target = None
-            pnp_point_mode = -1  # valid only in track_mode=0 (0=4p, 1=5p)
-            effective_track_mode = (
-                1
-                if (AUTO_SWITCH_TO_TRADITIONAL and _switch_state[1])
-                else TRACK_MODE
+            pnp_point_mode = -1  # 1 = five or more candidate spots
+            # (x, y, z, roll, pitch, yaw) sent over serial, written to the CSV
+            # and drawn; None = no output this frame (zeros are sent).
+            output = None
+
+            # ------------------------------------------------------------------
+            # Far layer: five-point PnP search over the candidate spots, on
+            # every frame.  With four spots no pose is solved: the spots carry
+            # no labels, and four of them are often three corners plus the
+            # centre LED.
+            # ------------------------------------------------------------------
+            center_points, pnp_point_mode, out_frame = detector.get_points(
+                left, out_frame
             )
-
-            if effective_track_mode == 1:
-                # ------------------------------------------------------------------
-                # track_mode=1: traditional feature extraction (largest bright blob).
-                # ------------------------------------------------------------------
-                solver.mode = 1
-                trad_target = traditional_detector.detect(left)
-                if trad_target is not None:
-                    out_frame = traditional_detector.visualize(
-                        out_frame, trad_target
-                    )
-                    h, w = left.shape[:2]
-                    ok, _, tvec_cam = solver.solve_fallback_from_centroid(
-                        image_center=(w / 2.0, h / 2.0),
-                        target_center=trad_target.center,
-                        target_area_px=trad_target.area_px,
-                        image_size=(w, h),
-                        physical_area_m2=THRESH_FALLBACK_TARGET_PHYSICAL_AREA_M2,
-                    )
-                    if ok and tvec_cam is not None:
-                        is_valid = True
-                        roll = pitch = yaw = 0.0
-
-                        msg = (
-                            f"[{tvec_cam[0]:.2f},{tvec_cam[1]:.2f},{tvec_cam[2]:.2f},"
-                            f"0.00,0.00,0.00,{effective_track_mode}]\r\n"
-                        )
-                        print("Pose (trad mode):", msg.strip())
-                        if ser is not None:
-                            try:
-                                ser.write(msg.encode("utf-8"))
-                            except Exception as e:
-                                print(f"Serial write failed: {e}")
-                if not is_valid and ser is not None:
-                    try:
-                        zero_msg = (
-                            f"[0.00,0.00,0.00,0.00,0.00,0.00,{effective_track_mode}]\r\n"
-                        )
-                        ser.write(zero_msg.encode("utf-8"))
-                    except Exception as e:
-                        print(f"Serial write failed: {e}")
-            else:
-                # ------------------------------------------------------------------
-                # track_mode=0: YOLO + PnP.
-                # ------------------------------------------------------------------
-                if detector is None:
-                    # Should never happen because detector is created for track_mode=0.
-                    raise RuntimeError(
-                        "ObjectDetector is None but TRACK_MODE == 0."
-                    )
-                detector.detect(left)
-                center_points, pnp_point_mode, out_frame = detector.get_points(
-                    left, out_frame
+            if pnp_point_mode == 1:
+                success, rvec_raw, tvec_raw = solver.solver(center_points)
+                err = solver._last_reproj_error
+                err_str = f"{err:.2f}px" if err is not None else "None"
+                print(
+                    f"Diag: 5-point, "
+                    f"candidates={solver._last_num_candidates}, "
+                    f"reproj={err_str}"
                 )
-
-                if len(center_points) >= 4:
-                    success, rvec_raw, tvec_raw = solver.solver(center_points)
-
-                    # Diagnostic print of PnP candidate count and reprojection error.
-                    err = getattr(solver, "_last_reproj_error", None)
-                    err_str = f"{err:.2f}px" if err is not None else "None"
-                    pnp_label = "5-point" if solver._pnp_num_points >= 5 else "4-point"
-                    print(
-                        f"Diag: {pnp_label}, "
-                        f"candidates={solver._last_num_candidates}, "
-                        f"reproj={err_str}"
+                if success and rvec_raw is not None and tvec_raw is not None:
+                    # Number the five points the search settled on
+                    # (corners 1-4, centre LED 5) on the output image.
+                    out_frame = detector.draw_final_points(
+                        out_frame, solver.last_points
+                    )
+                    rvec = rvec_raw.flatten()
+                    tvec = tvec_raw.flatten()
+                    # Camera pose in target frame O; angles in degrees,
+                    # all in (-180, 180].
+                    rvec_cam, tvec_cam, roll, pitch, yaw = (
+                        solver.get_camera_pose_euler_in_target_frame(rvec, tvec)
+                    )
+                    output = (
+                        tvec_cam[0], tvec_cam[1], tvec_cam[2],
+                        np.degrees(roll), np.degrees(pitch), np.degrees(yaw),
                     )
 
-                    if success and rvec_raw is not None and tvec_raw is not None:
-                        tvec = tvec_raw.flatten()
-                        rvec = rvec_raw.flatten()
+            # ------------------------------------------------------------------
+            # Near layer, gated per frame: no five-point pose on this frame nor
+            # on the LOST_FRAMES_BEFORE_NEAR before it, and the last accepted
+            # five-point distance below CLOSE_DISTANCE_THRESHOLD_M.  Then track
+            # the spot at the image centre: pixel offset + z from its area.
+            # ------------------------------------------------------------------
+            est = near.step(
+                detector.spots,
+                detector.areas,
+                image_size,
+                pose_z=None if output is None else float(tvec_cam[2]),
+                reproj_px=None if output is None else solver._last_reproj_error,
+                five_points=None if output is None else solver.last_points,
+            )
+            mode = MODE_NEAR if near.active else MODE_FAR
+            if mode == MODE_NEAR:
+                out_frame = near.draw(out_frame, detector.spots, est)
+                if est is not None:
+                    output = (est.dx_px, est.dy_px, est.z_m, 0.0, 0.0, 0.0)
+            if mode != prev_mode:
+                print(
+                    "Near layer on: no five-point pose for more than "
+                    f"{LOST_FRAMES_BEFORE_NEAR} frames, last five-point distance "
+                    f"below {CLOSE_DISTANCE_THRESHOLD_M} m."
+                    if mode == MODE_NEAR
+                    else "Near layer off: five-point pose again."
+                )
+                prev_mode = mode
 
-                        # Abnormal value filter: target behind camera (z < 0)
-                        if tvec[2] < 0:
-                            is_valid = False
-                            rvec, tvec = None, None
-                            rvec_cam, tvec_cam = None, None
-                        else:
-                            is_valid = True
-                            # Convert to camera pose in target frame + Euler angles
-                            rvec_cam, tvec_cam, roll, pitch, yaw = (
-                                solver.get_camera_pose_euler_in_target_frame(rvec, tvec)
-                            )
+            # Serial output; a frame without output sends zeros plus the mode.
+            if output is not None:
+                x_o, y_o, z_o, roll_o, pitch_o, yaw_o = output
+                msg = (
+                    f"[{x_o:.2f},{y_o:.2f},{z_o:.2f},"
+                    f"{roll_o:.2f},{pitch_o:.2f},{yaw_o:.2f},{mode}]\r\n"
+                )
+                label = "Near (px, px, m):" if mode == MODE_NEAR else "Pose (cam in target):"
+                print(label, msg.strip())
+            else:
+                msg = f"[0.00,0.00,0.00,0.00,0.00,0.00,{mode}]\r\n"
+            if ser is not None:
+                try:
+                    ser.write(msg.encode("utf-8"))
+                except Exception as e:
+                    print(f"Serial write failed: {e}")
 
-                        if tvec_cam is not None and roll is not None:
-                            # Angles to degrees, all in (-180,180].
-                            roll_deg = np.degrees(roll)
-                            pitch_deg = np.degrees(pitch)
-                            yaw_deg = np.degrees(yaw)
-                            msg = (
-                                f"[{tvec_cam[0]:.2f},{tvec_cam[1]:.2f},{tvec_cam[2]:.2f},"
-                                f"{roll_deg:.2f},{pitch_deg:.2f},{yaw_deg:.2f},"
-                                f"{effective_track_mode}]\r\n"
-                            )
-                            print("Pose (cam in target):", msg.strip())
-
-                            # Serial output (camera pose in target frame).
-                            if ser is not None:
-                                try:
-                                    ser.write(msg.encode("utf-8"))
-                                except Exception as e:
-                                    print(f"Serial write failed: {e}")
-                    else:
-                        # No valid pose: send zero values via serial.
-                        if ser is not None:
-                            try:
-                                zero_msg = f"[0.00,0.00,0.00,0.00,0.00,0.00,{effective_track_mode}]\r\n"
-                                ser.write(zero_msg.encode("utf-8"))
-                            except Exception as e:
-                                print(f"Serial write failed: {e}")
-                else:
-                    # Not enough points: send zero values via serial.
-                    if ser is not None:
-                        try:
-                            zero_msg = f"[0.00,0.00,0.00,0.00,0.00,0.00,{effective_track_mode}]\r\n"
-                            ser.write(zero_msg.encode("utf-8"))
-                        except Exception as e:
-                            print(f"Serial write failed: {e}")
-
-                # ------------------------------------------------------------------
-                # Auto-switch to traditional tracking:
-                #   condition1 = once a valid PnP pose is closer than
-                #                CLOSE_DISTANCE_THRESHOLD_M.
-                #   condition2 = after condition1, PnP is lost for
-                #                LOST_FRAMES_BEFORE_TRADITIONAL consecutive frames.
-                # When condition2 becomes True, subsequent frames use traditional
-                # tracking (effective_track_mode == 1) and stay there.
-                # ------------------------------------------------------------------
-                if AUTO_SWITCH_TO_TRADITIONAL:
-                    if (
-                        is_valid
-                        and tvec_cam is not None
-                        and tvec_cam[2] < CLOSE_DISTANCE_THRESHOLD_M
-                    ):
-                        _switch_state[0] = True
-                        _lost_frame_count = 0
-                    elif not is_valid:
-                        if _switch_state[0]:
-                            _lost_frame_count += 1
-                            if (
-                                _lost_frame_count
-                                >= LOST_FRAMES_BEFORE_TRADITIONAL
-                            ):
-                                _switch_state[1] = True
-                                if DEBUG:
-                                    print(
-                                        f"Auto-switch: PnP lost for "
-                                        f"{_lost_frame_count} frames, "
-                                        f"switching to traditional tracking."
-                                    )
-                        else:
-                            _lost_frame_count = 0
-                    else:
-                        _lost_frame_count = 0
-
-            # Save trajectory data (camera pose in target frame).
+            # Save trajectory data (the same values as the serial message).
             if SAVE_OUTPUT and traj_file is not None:
                 timestamp = time.time() - start_timestamp
-                if tvec_cam is not None:
-                    # For track_mode=1 and fallback roll/pitch/yaw are filled with
-                    # a placeholder; for PnP they are radians here.
-                    yaw_deg = np.degrees(yaw) if yaw is not None else 0.0
-                    pitch_deg = np.degrees(pitch) if pitch is not None else 0.0
-                    roll_deg = np.degrees(roll) if roll is not None else 0.0
+                if output is not None:
+                    x_o, y_o, z_o, roll_o, pitch_o, yaw_o = output
                     line = (
                         f"{timestamp:.6f},{frame_id},"
-                        f"{tvec_cam[0]:.6f},{tvec_cam[1]:.6f},{tvec_cam[2]:.6f},"
-                        f"{yaw_deg:.6f},{pitch_deg:.6f},{roll_deg:.6f}"
+                        f"{x_o:.6f},{y_o:.6f},{z_o:.6f},"
+                        f"{yaw_o:.6f},{pitch_o:.6f},{roll_o:.6f}"
                     )
-                    if ENABLE_TRACK_MODE_COLUMN:
-                        line += f",{effective_track_mode}"
-                    traj_file.write(line + "\n")
-                    traj_file.flush()
                 else:
-                    zeros = "0.0,0.0,0.0,0.0,0.0,0.0"
-                    if ENABLE_TRACK_MODE_COLUMN:
-                        zeros += f",{effective_track_mode}"
-                    traj_file.write(
-                        f"{timestamp:.6f},{frame_id},{zeros}\n"
-                    )
-                    traj_file.flush()
+                    line = f"{timestamp:.6f},{frame_id},0.0,0.0,0.0,0.0,0.0,0.0"
+                if ENABLE_TRACK_MODE_COLUMN:
+                    line += f",{mode}"
+                traj_file.write(line + "\n")
+                traj_file.flush()
                 frame_id += 1
 
-            # Visualization.
-            # Build the on-image readout from the docking output frame O so it
-            # matches the serial/CSV values exactly (angles in degrees, (-180,180]).
-            pose_text = None
-            if tvec_cam is not None and roll is not None:
-                pose_text = (
-                    tvec_cam[0], tvec_cam[1], tvec_cam[2],
-                    np.degrees(roll), np.degrees(pitch), np.degrees(yaw),
-                )
+            # Visualization.  The far layer's readout uses the output values so
+            # it matches the serial/CSV output exactly; the near layer has
+            # already drawn its own overlay.
             out_frame = visualize_frame(
                 frame=out_frame,
                 rvec=rvec,
                 tvec=tvec,
                 solver=solver,
-                is_valid=is_valid,
-                show_rotation=(
-                    solver._pnp_num_points >= 5
-                    or (solver._pnp_num_points == 4 and SHOW_ROTATION_FOR_4POINT)
-                ),
-                pose_text=pose_text,
+                is_valid=output is not None,
+                show_rotation=True,
+                pose_text=output if mode == MODE_FAR else None,
                 mode=pnp_point_mode,
             )
 
@@ -480,11 +383,13 @@ def main() -> None:
             if SAVE_OUTPUT and output_data_out is not None:
                 output_data_out.write(out_frame)
 
-            # Update live visualization window
+            # Update live visualization window with metric five-point poses
+            # (pose_viz_live labels mode 1 "5-point").  Near-layer frames show
+            # as invalid there because their x/y are pixels.
             if viz is not None:
                 viz.update(
-                    tvec_cam, rvec_cam, is_valid=is_valid, roll=roll, pitch=pitch,
-                    yaw=yaw, mode=solver.mode,
+                    tvec_cam, rvec_cam, is_valid=tvec_cam is not None, roll=roll,
+                    pitch=pitch, yaw=yaw, mode=1,
                 )
 
             if cv2.waitKey(1) & 0xFF == ord("q"):

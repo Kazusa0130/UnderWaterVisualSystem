@@ -4,7 +4,7 @@ import numpy as np
 import sys
 
 VIDEO_PATH = 1  # Use 0 for webcam
-SAVE_PATH = "C:/Users/HaoZheJiang/Downloads/nwpu_xianxia/datasets_0813/"
+SAVE_PATH = "C:/Users/HaoZheJiang/Documents/ITRLab/Project/261019/lateral_docking"
 
 
 def count_files_in_directory(directory_path):
@@ -24,7 +24,7 @@ def main():
     camera = cv2.VideoCapture(VIDEO_PATH)
     if sys.platform.startswith("win"):
         camera.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.0)
-        camera.set(cv2.CAP_PROP_EXPOSURE, -6)
+        camera.set(cv2.CAP_PROP_EXPOSURE, -9)
     elif sys.platform.startswith("linux"):
         camera.set(cv2.CAP_PROP_BUFFERSIZE,1)
         camera.set(cv2.CAP_PROP_FPS, 20)
