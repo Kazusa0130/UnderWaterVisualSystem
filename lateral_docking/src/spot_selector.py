@@ -114,6 +114,9 @@ def select_target_points(
     max_points: int = 6,
     edge_factor: float = 2.5,
     min_edge: float = 15.0,
+    areas: np.ndarray | None = None,
+    min_spot_area_ratio: float = 0.1,
+    min_group_area_ratio: float = 0.25,
 ) -> Selection:
     """Choose the candidate points of the real target.
 
@@ -125,6 +128,15 @@ def select_target_points(
         max_points: Cap on the number of kept points; the extra spots are the
             top-most of the real group.
         edge_factor, min_edge: See :func:`cluster_spots`.
+        areas: Optional ``(N,)`` core areas in pixels matching ``points``.
+            When provided, obviously dim ghost groups are ignored before
+            picking the lowest group, and tiny reflection speckles are dropped
+            before the top-most real LEDs when applying ``max_points``.
+        min_spot_area_ratio: When ``len(pool) > max_points`` and ``areas`` is
+            given, spots smaller than this fraction of the median area of the
+            largest five spots in ``pool`` are evicted before full-size spots.
+        min_group_area_ratio: Candidate groups whose median spot area is below
+            this fraction of the strongest group's median are discarded.
 
     Returns:
         A :class:`Selection`.  ``kept`` is empty if no group has at least
@@ -134,17 +146,45 @@ def select_target_points(
     n = len(points)
     if n == 0:
         return Selection(np.zeros(0, int), np.zeros(0, int), 0)
+    area_arr: np.ndarray | None = None
+    if areas is not None:
+        area_arr = np.asarray(areas, dtype=float).reshape(-1)
+        if len(area_arr) != n:
+            raise ValueError(f"areas length ({len(area_arr)}) must match points ({n})")
 
     if remove_mirror:
         groups = cluster_spots(points, edge_factor, min_edge)
         candidates = [g for g in groups if len(g) >= min_group]
         if not candidates:
             return Selection(np.zeros(0, int), np.arange(n), len(groups))
+        if area_arr is not None and len(candidates) > 1 and min_group_area_ratio > 0.0:
+            medians = [float(np.median(area_arr[g])) for g in candidates]
+            best_median = max(medians)
+            if best_median > 0.0:
+                strong_groups = [
+                    g for g, m in zip(candidates, medians)
+                    if m >= min_group_area_ratio * best_median
+                ]
+                if strong_groups:
+                    candidates = strong_groups
         # The reflection sits above the real target: keep the lowest group.
         pool = max(candidates, key=lambda g: points[g, 1].mean())
         n_groups = len(groups)
     else:
         pool, n_groups = np.arange(n), 1
+
+    if area_arr is not None and len(pool) > max_points and min_spot_area_ratio > 0.0:
+        pool_areas = area_arr[pool]
+        ref_area = float(np.median(np.sort(pool_areas)[-min(5, len(pool_areas)):]))
+        if ref_area > 0.0:
+            strong = pool[pool_areas >= min_spot_area_ratio * ref_area]
+            if len(strong) >= max_points:
+                pool = strong
+            elif len(strong) > 0:
+                weak = pool[pool_areas < min_spot_area_ratio * ref_area]
+                weak_order = np.lexsort((points[weak, 1], area_arr[weak]))
+                keep_weak = weak[weak_order[-(max_points - len(strong)):]]
+                pool = np.concatenate([strong, keep_weak])
 
     order = pool[np.argsort(points[pool, 1], kind="stable")]  # top to bottom
     kept = order[-max_points:] if len(order) > max_points else order

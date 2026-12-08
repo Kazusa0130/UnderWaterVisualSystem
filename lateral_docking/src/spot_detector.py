@@ -31,6 +31,8 @@ from config import (
     SPOT_CLUSTER_EDGE_FACTOR,
     SPOT_CLUSTER_MIN_EDGE_PX,
     SPOT_MAX_CANDIDATES,
+    SPOT_MIN_AREA_RATIO,
+    SPOT_MIN_GROUP_AREA_RATIO,
 )
 from detect import detect_with_areas
 from spot_selector import Selection, select_target_points
@@ -73,6 +75,9 @@ class SpotDetector:
             max_points=SPOT_MAX_CANDIDATES,
             edge_factor=SPOT_CLUSTER_EDGE_FACTOR,
             min_edge=SPOT_CLUSTER_MIN_EDGE_PX,
+            areas=self.areas,
+            min_spot_area_ratio=SPOT_MIN_AREA_RATIO,
+            min_group_area_ratio=SPOT_MIN_GROUP_AREA_RATIO,
         )
         if self.debug:
             sel = self.selection

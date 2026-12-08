@@ -1,5 +1,5 @@
 MODEL_PATH = "./lateral_docking/models/best_0813.pt"
-VIDEO_PATH = "./lateral_docking/videos/2026_0812/data8.mp4"
+VIDEO_PATH = "./lateral_docking/videos/2026_1204/raw_data_1.avi"
 # VIDEO_PATH = "./lateral_docking/videos/2026_1019/data0.avi"# VIDEO_PATH = 0
 # VIDEO_PATH = 0
 CONFIG_PATH = "./lateral_docking/config/stereo_camera_npu_1019/camera_parameters.yaml"
@@ -27,6 +27,8 @@ MIRROR_MODULE = 1  # 0: 不剔除镜像点, 1: 剔除镜像点（保留图像最
 SPOT_MAX_CANDIDATES = 6          # 参与五点假设搜索的最大候选光点数（每多一个点，PnP 次数约增加 4~5 倍）
 SPOT_CLUSTER_EDGE_FACTOR = 2.5   # 光点分组：最小生成树中长于 (该倍数 x 中位边长) 的连线视为组间距离
 SPOT_CLUSTER_MIN_EDGE_PX = 15.0  # 光点分组：切分阈值下限（像素）
+SPOT_MIN_AREA_RATIO = 0.1        # 候选点数超过上限时，低于主光点中位面积该比例的微弱反光点优先剔除
+SPOT_MIN_GROUP_AREA_RATIO = 0.25 # 多组光点并存时，中位面积低于最强组该比例的暗弱鬼影组（如侧墙反光）予以忽略
 MIRROR_MAX_ABS_ROLL_DEG = 90.0   # 五点解的 |roll| 超过该值视为倒影（目标上下颠倒）而丢弃；None 表示不检查
 
 # ---------------------------------------------------------------------------

@@ -519,9 +519,9 @@ class Solver:
 
     # Permutation mapping the docking output-frame axes to the standard ZYX
     # axes used by the Euler helpers:
-    #   output Z (line of sight) -> roll-about-X
-    #   output X (lateral / left) -> pitch-about-Y
-    #   output Y (vertical / down) -> yaw-about-Z
+    #   output Z (line of sight, toward camera) -> roll-about-X
+    #   output X (lateral / right)              -> pitch-about-Y
+    #   output Y (vertical / up)                -> yaw-about-Z
     _DOCK_AXIS_PERM = np.array(
         [
             [0.0, 0.0, 1.0],
@@ -530,13 +530,13 @@ class Solver:
         ]
     )
     # Native solvePnP target frame (X-right, Y-down, Z-away-from-camera) ->
-    # docking output frame O (X-left, Y-down, Z-toward-camera).
-    # This is a 180 deg rotation about the Y (down) axis: diag(-1, 1, -1).
-    _M_NATIVE_TO_OUT = np.diag([-1.0, 1.0, -1.0])
+    # docking output frame O (X-right, Y-up, Z-toward-camera).
+    # This is a 180 deg rotation about the X (right) axis: diag(1, -1, -1).
+    _M_NATIVE_TO_OUT = np.diag([1.0, -1.0, -1.0])
     # Orientation of an ideal head-on, upright camera expressed in the output
     # frame O.  Equal to the frame map itself: the head-on camera looks toward
-    # the target (camera +Z = -Z_o) with image-up aligned to target-up.
-    _R_HEADON_OUT = np.diag([-1.0, 1.0, -1.0])
+    # the target (camera +Z = -Z_o) with image-right = +X_o and image-down = -Y_o.
+    _R_HEADON_OUT = np.diag([1.0, -1.0, -1.0])
 
     @staticmethod
     def docking_euler_to_rotation_output(
@@ -547,13 +547,13 @@ class Solver:
         Inverse of the decomposition performed by
         :meth:`get_camera_pose_euler_in_target_frame`. Given the docking
         ``(roll, pitch, yaw)`` (radians) it returns the camera's rotation
-        matrix in the output frame O (X-left, Y-down, Z-toward-camera),
+        matrix in the output frame O (X-right, Y-up, Z-toward-camera),
         suitable for drawing camera axes/frustums.
 
         Args:
-            roll: Bank about the line-of-sight axis (radians).
-            pitch: Tilt about the lateral axis (radians).
-            yaw: Heading about the vertical (down) axis (radians).
+            roll: Bank about the line-of-sight axis (+Z_o, toward camera) in radians.
+            pitch: Tilt about the lateral axis (+X_o, image right) in radians.
+            yaw: Heading about the vertical axis (+Y_o, up) in radians.
 
         Returns:
             3x3 rotation matrix of the camera in the output frame O.
@@ -574,21 +574,30 @@ class Solver:
                 Yaw/Pitch/Roll lines; if False, only the X/Y/Z translation.
             pose_text: Optional ``(x, y, z, roll, pitch, yaw)`` in the docking
                 output frame O (position in meters, angles in **degrees**,
-                ``(-180, 180]``). When provided, the on-image text uses these
-                values so the overlay matches the serial/CSV output exactly.
-                When None, falls back to decomposing ``self.rvec``/``self.tvec``
-                in the raw camera frame (legacy behavior).
+                ``(-180, 180]``). When provided, both the projected RGB axes
+                and the on-image text use output frame O (X-right, Y-up,
+                Z-toward-camera) so the arrows match the serial/CSV readout.
+                When None, falls back to the native solvePnP target frame
+                (legacy behavior).
         """
         if pose_text is not None:
             x_t, y_t, z_t, roll_deg, pitch_deg, yaw_deg = pose_text
         if show_rotation:
-            # Reproject 3D axes to image plane
-            axis_points_4 = np.float32([
-                [0, 0, 0],
-                [length, 0, 0],
-                [0, length, 0],
-                [0, 0, length]
-            ]).reshape(-1, 3)
+            # Reproject 3D axes to image plane.  When pose_text is provided,
+            # transform the axis unit vectors into native target coordinates
+            # via _M_NATIVE_TO_OUT.T so the drawn RGB arrows match output
+            # frame O (X-right, Y-up, Z-toward-camera).
+            if pose_text is not None:
+                axis_points_4 = np.vstack(
+                    [np.zeros((1, 3)), Solver._M_NATIVE_TO_OUT.T * length]
+                ).astype(np.float32)
+            else:
+                axis_points_4 = np.float32([
+                    [0, 0, 0],
+                    [length, 0, 0],
+                    [0, length, 0],
+                    [0, 0, length]
+                ]).reshape(-1, 3)
             img_points, _ = cv2.projectPoints(
                 axis_points_4, self.rvec, self.tvec,
                 self.intrinsic_matrix, self.dist_coeffs
@@ -727,15 +736,14 @@ class Solver:
     ) -> tuple[np.ndarray | None, np.ndarray | None, float | None, float | None, float | None]:
         """Calculate camera pose + docking RPY in the output target frame.
 
-        Output frame O (origin at target, axes defined w.r.t. the camera
-        frame directions):
-            - X: left  (positive toward image left)
-            - Y: down  (positive toward the ground)
+        Output frame O (origin at target, right-handed physical frame):
+            - X: right (positive toward image right; camera on target's left has X < 0)
+            - Y: up    (positive upward; camera above target has Y > 0)
             - Z: toward camera (normal to target plane, positive in front)
 
         This frame is obtained from the native OpenCV solvePnP target frame
         (X-right, Y-down, Z-away-from-camera) by a 180 deg rotation about the
-        Y (down) axis: ``M = diag(-1, 1, -1)``.
+        X (right) axis: ``M = diag(1, -1, -1)``.
 
         ``tvec_cam`` is the camera position in this output frame.
 
@@ -745,14 +753,16 @@ class Solver:
         rule about the output-frame axes. All three are wrapped to
         ``(-pi, pi]`` (i.e. -180..180 deg):
 
-            - ``yaw``:   heading about the vertical (down) axis. Target
-              centered = 0; when the camera pans **right** (target moves to the
-              image **left**) yaw is **positive**; panning left makes it
+            - ``yaw``:   heading about the vertical (up, +Y_o) axis. Target
+              centered = 0; when the camera pans **left** (target moves to the
+              image **right**) yaw is **positive**; panning right makes it
               negative.
-            - ``pitch``: tilt about the lateral axis. Parallel = 0; right-hand
-              rotation is positive, the opposite is negative.
-            - ``roll``:  bank about the line-of-sight axis. Parallel = 0;
-              right-hand rotation is positive, the opposite is negative.
+            - ``pitch``: tilt about the lateral (right, +X_o) axis. Parallel = 0;
+              pitching nose **up** (target moves down in image) is **positive**;
+              pitching down is negative.
+            - ``roll``:  bank about the line-of-sight (+Z_o, toward camera) axis.
+              Parallel = 0; right-hand rotation about +Z_o is positive, the
+              opposite is negative.
 
         A perfect head-on, upright camera therefore yields
         ``roll = pitch = yaw = 0``.
@@ -777,8 +787,8 @@ class Solver:
         # (X=right, Y=down, Z=away-from-camera).
         R_cam_to_target_native, _ = cv2.Rodrigues(np.array(rvec_cam).flatten())
 
-        # Transform to the output frame O (X-left, Y-down, Z-toward-camera):
-        # a 180 deg rotation about Y (down), i.e. diag(-1, 1, -1).
+        # Transform to the output frame O (X-right, Y-up, Z-toward-camera):
+        # a 180 deg rotation about X (right), i.e. diag(1, -1, -1).
         M = Solver._M_NATIVE_TO_OUT
         R_cam_out = M @ R_cam_to_target_native
         tvec_out = M @ np.array(tvec_cam).flatten()
@@ -792,9 +802,9 @@ class Solver:
         # Re-express the deviation so that docking axes line up with the
         # standard ZYX (roll-about-X, pitch-about-Y, yaw-about-Z) used by
         # :meth:`rotation_matrix_to_euler_angles`:
-        #   output Z (line of sight)  -> roll
-        #   output X (lateral / left) -> pitch
-        #   output Y (vertical / down) -> yaw
+        #   output Z (line of sight, toward camera) -> roll
+        #   output X (lateral / right)              -> pitch
+        #   output Y (vertical / up)                -> yaw
         P = Solver._DOCK_AXIS_PERM
         R_std = P @ R_delta @ P.T
 

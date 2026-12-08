@@ -101,6 +101,33 @@ class SpotParams:
         split_min_radius: Minimum lobe radius in pixels.
         split_min_lobe_ratio: Lobes narrower than this fraction of the widest
             lobe are rim bumps and are ignored.
+        split_max_elong: Maximum core elongation eligible for splitting.
+            Prevents long linear specular reflections on metal struts from
+            bypassing ``max_elong`` through distance-transform width ripples.
+            ``0`` disables the cap.
+        split_lobe_min_ch: Minimum local ``min(B, G, R) / peak`` (within a
+            3x3 window around a lobe centre) required to keep a lobe from
+            :func:`_split_lobes` on colour frames.  Drops pure-green bloom
+            lobes next to a single white LED and green ripple lobes along
+            reflections.  ``0`` disables the check.
+        min_core_ch_ratio: Minimum mean ``min(B, G, R) / max(B, G, R)`` inside
+            a core that lacks a saturated white emitter.  Rejects pure-green
+            reflections, lens-dome glares and detached bloom patches on colour
+            frames.  ``0`` disables the check.
+        min_white_share: Minimum fraction of core pixels reaching
+            ``white_level`` (alongside ``white_min_area``) for a core to count
+            as white-cored.
+        mid_ratio, max_mid_elong: Cores without a white emitter are also
+            flood-filled down to ``mid_ratio * peak`` (8-connected) and
+            rejected when that region's elongation exceeds ``max_mid_elong``.
+            Rejects linear edge glints on acrylic plates and metal struts whose
+            90% core is a small hotspot.  ``max_mid_elong = 0`` disables it.
+        min_unsat_area_ratio, unsat_ref_min_area: When the frame contains a
+            saturated white LED whose core area is at least
+            ``unsat_ref_min_area``, unsaturated spots smaller than
+            ``min_unsat_area_ratio`` times the largest such area are rejected
+            as dim specular reflections (e.g. from a rear acrylic plate).
+            ``min_unsat_area_ratio = 0`` disables the check.
         white_level, white_dip: An LED's emitter saturates all three
             channels, while the bloom that joins neighbouring LEDs is
             saturated in green only.  A saturated core is split into one spot
@@ -136,6 +163,14 @@ class SpotParams:
     split_neck: float = 0.9
     split_min_radius: float = 1.5
     split_min_lobe_ratio: float = 0.6
+    split_max_elong: float = 5.5
+    split_lobe_min_ch: float = 0.20
+    min_core_ch_ratio: float = 0.16
+    min_white_share: float = 0.03
+    mid_ratio: float = 0.65
+    max_mid_elong: float = 3.5
+    min_unsat_area_ratio: float = 0.03
+    unsat_ref_min_area: float = 120.0
     white_level: int = 230
     white_dip: int = 30
     white_min_area: int = 3
@@ -224,6 +259,21 @@ def _split_lobes(core: np.ndarray, p: SpotParams) -> list[tuple[float, float, fl
         widest = lobes[0][2]
         lobes = [lobe for lobe in lobes if lobe[2] >= p.split_min_lobe_ratio * widest]
     return lobes
+
+
+def _filter_green_lobes(
+    bgr: np.ndarray, lobes: list[tuple[float, float, float]], min_low: float
+) -> list[tuple[float, float, float]]:
+    """Drop distance-transform lobes that sit on pure-green bloom or streaks."""
+    low = bgr.min(axis=2)
+    h, w = low.shape
+    kept: list[tuple[float, float, float]] = []
+    for lx, ly, radius in lobes:
+        ix, iy = int(round(lx)), int(round(ly))
+        patch = low[max(0, iy - 1):min(h, iy + 2), max(0, ix - 1):min(w, ix + 2)]
+        if patch.size and float(patch.max()) >= min_low:
+            kept.append((lx, ly, radius))
+    return kept
 
 
 def _white_regions(
@@ -373,6 +423,7 @@ def detect_with_areas(
     mask = np.zeros((h + 2, w + 2), np.uint8)
     centers: list[tuple[float, float]] = []
     areas: list[float] = []
+    max_white_area = 0.0
 
     for i in np.argsort(-peaks, kind="stable"):
         x, y, peak = int(xs[i]), int(ys[i]), int(peaks[i])
@@ -393,14 +444,22 @@ def detect_with_areas(
         area = int(np.count_nonzero(core))
         if not p.min_area <= area <= p.max_area:
             continue
+        if (
+            not saturated
+            and p.min_unsat_area_ratio > 0.0
+            and max_white_area >= p.unsat_ref_min_area
+            and area < p.min_unsat_area_ratio * max_white_area
+        ):
+            continue
 
         # Crop with a margin for the rim, the background ring and the split.
         x0, y0 = max(0, cx - _MARGIN), max(0, cy - _MARGIN)
         x1, y1 = min(w, cx + core.shape[1] + _MARGIN), min(h, cy + core.shape[0] + _MARGIN)
         core_crop = np.zeros((y1 - y0, x1 - x0), np.uint8)
         core_crop[cy - y0:cy - y0 + core.shape[0], cx - x0:cx - x0 + core.shape[1]] = core
-        if bgr is not None and not _rim_is_green(
-            bgr[y0:y1, x0:x1], bright[y0:y1, x0:x1], core_crop, peak, p
+        bgr_crop = bgr[y0:y1, x0:x1] if bgr is not None else None
+        if bgr_crop is not None and not _rim_is_green(
+            bgr_crop, bright[y0:y1, x0:x1], core_crop, peak, p
         ):
             continue
         if not saturated:
@@ -411,43 +470,81 @@ def detect_with_areas(
             if ring.size and np.percentile(ring, 25) > p.max_bg_ratio * peak:
                 continue
 
-        if area >= p.split_min_area:
+        white_pixels = 0
+        has_white = False
+        if bgr is not None:
+            core_low = bgr[cy:cy + core.shape[0], cx:cx + core.shape[1]][core].min(axis=1)
+            if p.white_level > 0:
+                white_pixels = int(np.count_nonzero(core_low >= p.white_level))
+                has_white = (
+                    white_pixels >= p.white_min_area
+                    and white_pixels >= p.min_white_share * area
+                )
+            if not has_white and p.min_core_ch_ratio > 0.0:
+                core_bright = float(
+                    bright[cy:cy + core.shape[0], cx:cx + core.shape[1]][core].mean()
+                )
+                if float(core_low.mean()) / max(core_bright, 1.0) < p.min_core_ch_ratio:
+                    continue
+
+        if not has_white and p.max_mid_elong > 0.0:
+            # Linear reflections along acrylic/metal edges can look compact at
+            # core_ratio while stretching into a narrow line at mid_ratio.
+            mid_level = max(15, math.ceil(p.mid_ratio * peak))
+            _, _, mid_region = _flood(smooth, mask, x, y, peak - mid_level, 8)
+            if _elongation(mid_region.astype(np.uint8)) > p.max_mid_elong:
+                continue
+
+        elong = _elongation(core_crop)
+        if area >= p.split_min_area and (p.split_max_elong <= 0.0 or elong <= p.split_max_elong):
             # Touching LEDs, found two ways: necks in the core's shape (lobes)
             # and separate white emitters.  Whichever finds more LEDs wins;
             # on a tie the emitters win, since their centroids are not pulled
             # by the bloom.
             lobes = _split_lobes(core_crop, p)
+            if len(lobes) >= 2 and bgr_crop is not None and p.split_lobe_min_ch > 0.0:
+                lobes = _filter_green_lobes(bgr_crop, lobes, p.split_lobe_min_ch * peak)
             whites = []
-            if saturated and bgr is not None and p.white_level > 0:
-                whites = _white_regions(bgr[y0:y1, x0:x1], core_crop, p)
+            if saturated and bgr_crop is not None and p.white_level > 0 and has_white:
+                whites = _white_regions(bgr_crop, core_crop, p)
             if len(whites) >= 2 and len(whites) >= len(lobes):
                 total = float(sum(r[2] for r in whites))
-                centers.extend((x0 + wx, y0 + wy) for wx, wy, _ in whites)
-                areas.extend(area * r[2] / total for r in whites)
+                for wx, wy, wc in whites:
+                    spot_area = area * wc / total
+                    centers.append((x0 + wx, y0 + wy))
+                    areas.append(spot_area)
+                    if spot_area > max_white_area:
+                        max_white_area = spot_area
                 continue
             if len(lobes) >= 2:
+                spot_area = area / len(lobes)
                 centers.extend((x0 + lx, y0 + ly) for lx, ly, _ in lobes)
-                areas.extend([area / len(lobes)] * len(lobes))
+                areas.extend([spot_area] * len(lobes))
+                if saturated and has_white and spot_area > max_white_area:
+                    max_white_area = spot_area
                 continue
-        if _elongation(core_crop) > p.max_elong:
+        if elong > p.max_elong:
             continue
-        if saturated and bgr is not None and p.white_centre:
+        if saturated and bgr_crop is not None and p.white_centre and white_pixels >= p.white_min_area:
             # The white emitter's centroid is not pulled by bloom and spikes.
             # Weights ramp up from white_level - white_dip, so the rim of the
             # emitter gives sub-pixel precision.
-            low = bgr[y0:y1, x0:x1].min(axis=2).astype(np.float32) * core_crop
-            if np.count_nonzero(low >= p.white_level) >= p.white_min_area:
-                weight = np.clip(low - (p.white_level - p.white_dip), 0.0, None)
-                gy, gx = np.mgrid[y0:y1, x0:x1]
-                total = float(weight.sum())
-                centers.append((float((weight * gx).sum()) / total, float((weight * gy).sum()) / total))
-                areas.append(float(area))
-                continue
+            low = bgr_crop.min(axis=2).astype(np.float32) * core_crop
+            weight = np.clip(low - (p.white_level - p.white_dip), 0.0, None)
+            gy, gx = np.mgrid[y0:y1, x0:x1]
+            total = float(weight.sum())
+            centers.append((float((weight * gx).sum()) / total, float((weight * gy).sum()) / total))
+            areas.append(float(area))
+            if has_white and area > max_white_area:
+                max_white_area = float(area)
+            continue
         weight = (smooth[y0:y1, x0:x1].astype(np.float32) - (level - 1)) * core_crop
         gy, gx = np.mgrid[y0:y1, x0:x1]
         total = float(weight.sum())
         centers.append((float((weight * gx).sum()) / total, float((weight * gy).sum()) / total))
         areas.append(float(area))
+        if saturated and has_white and area > max_white_area:
+            max_white_area = float(area)
 
     return (
         np.asarray(centers, dtype=np.float64).reshape(-1, 2),

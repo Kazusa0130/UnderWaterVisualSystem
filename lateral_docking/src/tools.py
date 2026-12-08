@@ -48,8 +48,8 @@ def parse_traj_file(filepath):
         timestamp,frame_id,x,y,z,yaw,pitch,roll
 
     Coordinate system (output target frame O):
-        - X: left (positive toward image left)
-        - Y: down (positive toward the ground)
+        - X: right (positive toward image right)
+        - Y: up (positive upward)
         - Z: toward camera (normal to target, positive in front)
 
     Angles in the CSV are stored in **degrees** (roll, pitch, yaw all in
