@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+
+# 会话/工具
+.zcode/
+
+# 大体积数据与产物（不入库）
+videos/
+outputs/
+reports/
+# 本机 outputs/ 被 Windows 文件权限挡住时的评测工作根目录（本会话沙箱问题，非项目约定）
+manta_eval/
+*.mp4
+*.mp4v
+
+# 模型权重：onnx 可由 pt 导出，不入库；pt 体积小且不可再生，入库
+models/*.onnx
+
+# 共享 venv 与克隆的算法仓库
+track/envs/
+track/repos/
+
+# git worktree 并行工作区
+worktrees/

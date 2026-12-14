@@ -1,0 +1,9 @@
+path: datasets/underwater_semantic
+train: images/train
+val: images/val
+test: images/test
+masks_dir: annotations
+names:
+    0: background
+    1: glass
+    2: obstacle

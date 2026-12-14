@@ -1,0 +1,66 @@
+base_config: replay_avoidance.yaml
+segmentation:
+    model: models/convnext_tiny_fpn_best.pt
+    device: cuda:0
+    half: true
+    domain_validated: false
+    confidence_threshold: 0.30
+    min_component_pixels: 64
+    architecture: convnext_tiny_fpn
+    input_preprocessing: imagenet_normalization_rgb_no_color_enhancement
+    source_dataset: datasets/underwater_seg_combined
+    classes: [background, floor, reflection, mirror, door, coral, mountain, circle, aruco, camera, 硅胶样机, 产品样机]
+    detection_classes: [mirror, door, coral, mountain, circle, 硅胶样机, 产品样机]
+    glass_classes: [mirror]
+    background_class: background
+    unknown_is_not_target: true
+waypoint_planner:
+    robot_radius_m: 0.22
+    semantic_margin_m: 0.14
+    lookahead_m: 2.2
+    min_waypoint_arc_m: 0.55
+    max_heading_deg: 32.0
+    heading_step_deg: 2.0
+    turn_arc_length_m: 0.90
+    num_waypoints: 5
+    waypoint_y_m: 0.22
+    vertical_up_m: 0.35
+    vertical_down_m: 0.24
+    semantic_vertical_up_m: 0.55
+    semantic_vertical_down_m: 0.60
+    grid_resolution_m: 0.05
+    temporal_alpha: 0.45
+    max_heading_delta_deg: 12.0
+pointcloud_visualization:
+    device: cuda:0
+    panel_width: 640
+    panel_height: 480
+    stride: 1
+    min_depth_m: 0.20
+    max_depth_m: 4.50
+    color_mode: rgb
+    camera_pos_m: [0.0, -1.95, -2.05]
+    look_at_m: [0.0, 0.05, 1.75]
+    virtual_focal_px: 440.0
+    floor_y_m: 0.55
+    splat_near_z_m: 3.20
+    show_frustum: true
+    show_floor_reference: true
+    show_colorbar: false
+    only_semantic_targets: true
+    highlight_obstacles: true
+    highlight_glass: true
+    obstacle_color_bgr: [30, 110, 255]
+    glass_color_bgr: [220, 85, 215]
+    obstacle_blend_alpha: 0.65
+    glass_blend_alpha: 0.72
+recording:
+    enabled: true
+    output_root: outputs
+    raw_subdir: raw_data
+    output_subdir: output_data
+    reproject_subdir: reproject_data
+    codec: h264
+    extension: .mp4
+    index_width: 3
+    sync_pair_index: true

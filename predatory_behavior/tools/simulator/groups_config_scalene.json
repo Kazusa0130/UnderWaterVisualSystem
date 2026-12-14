@@ -1,0 +1,29 @@
+{
+  "comment": "非等边三点标记光点群布局 (scale=1.0 为物理尺寸 0.490m x 0.6m; spin_deg 为标记面内自转); 世界系 y~0 为 5m 参考面, rpy_deg=(90,0,0) 时标记平面正对相机",
+  "defaults": {
+    "scale": 1.0,
+    "spot_radius": 0.06,
+    "color": [0.05, 1.0, 0.15],
+    "strength": 20.0
+  },
+  "groups": [
+    {
+      "name": "left",
+      "center": [-1.5, 0.30, 0.35],
+      "rpy_deg": [68.0, 14.0, 0.0],
+      "spin_deg": 0.0
+    },
+    {
+      "name": "middle_facing_camera",
+      "center": [0.0, -0.25, -0.05],
+      "rpy_deg": [90.0, 0.0, 0.0],
+      "spin_deg": 0.0
+    },
+    {
+      "name": "right",
+      "center": [1.5, 0.15, -0.40],
+      "rpy_deg": [112.0, -18.0, 0.0],
+      "spin_deg": 0.0
+    }
+  ]
+}

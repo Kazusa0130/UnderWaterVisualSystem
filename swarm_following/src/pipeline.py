@@ -1,18 +1,43 @@
+"""Compose and run the main stereo tracking application."""
+
 import time
-from collections import deque
-from typing import Optional
+from contextlib import ExitStack
 
 import cv2
-import numpy as np
-from ultralytics import YOLO
 
 import config as cfg
-from stereo_depth import StereoDepthEstimator, load_stereo_config, build_sgbm_params
-from vision_utils import find_black_center, classify_in_roi
-from tools import open_video_writers, open_serial_log
+from depth_module import build_depth_runner
+from depth_visualizer import compose_tracking_and_depth, draw_target_telemetry_hud
+from detector import create_detector
+from frame_source import StereoFrameSource
+from perception_factory import build_frame_processor, build_motion_guard, build_motion_visualizer
+from pipeline_control import FollowController, FollowPolicy, SerialSink, serial_send_decision
+from pipeline_output import StreamOutput, draw_measurement
+from stereo_depth import StereoRectifier, load_stereo_config
+from target_measurement import TargetMeasurer
+from tools import open_serial_log, open_video_writers
+from track import create_tracker
+from vision_utils import classify_in_roi
 
 
 def _setup_camera():
+    """按 cfg.INPUT_MODE 打开帧源。
+
+    - "following_data1"（旧模式）：单 VideoCapture，原行为逐行不变；
+    - "stereo_new"：左右目两个独立 640x480 正立文件，直读（返回 (left, right)）。
+    """
+    if getattr(cfg, "INPUT_MODE", "following_data1") == "stereo_new":
+        cap_left = cv2.VideoCapture(cfg.CAMERA_INDEX_LEFT)
+        cap_right = cv2.VideoCapture(cfg.CAMERA_INDEX_RIGHT)
+        for cap in (cap_left, cap_right):
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not (cap_left.isOpened() and cap_right.isOpened()):
+            cap_left.release()
+            cap_right.release()
+            raise RuntimeError(
+                f"stereo_new 输入打开失败: left={cfg.CAMERA_INDEX_LEFT} right={cfg.CAMERA_INDEX_RIGHT}"
+            )
+        return cap_left, cap_right
     cap = cv2.VideoCapture(cfg.CAMERA_INDEX)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     cap.set(cv2.CAP_PROP_FPS, cfg.FPS)
@@ -20,158 +45,202 @@ def _setup_camera():
     return cap
 
 
-def process_stream():
-    start_time = time.time()
-    cap = _setup_camera()
+def _build_processor(fps, depth_runner):
+    detector = create_detector()
+    processor = build_frame_processor(
+        lambda packet: detector.predict(packet.left), fps, depth_runner=depth_runner,
+        tracker_factory=create_tracker,
+    )
+    return detector, processor.process, processor
 
-    image_size = (cfg.WIDTH, cfg.HEIGHT)
-    stereo_config = load_stereo_config(cfg.CAMERA_YAML, image_size)
-    sgbm_params = build_sgbm_params(image_size)
-    depth_estimator = StereoDepthEstimator(stereo_config, sgbm_params)
 
-    model = YOLO(cfg.WEIGHTS_PATH).to("cuda")
-
-    # 串口直接初始化（不使用多线程）
-    ser = None
-    if cfg.SERIAL_ENABLED:
-        try:
-            import serial
-            ser = serial.Serial(cfg.SERIAL_PORT, cfg.SERIAL_BAUD, timeout=0.1)
-            time.sleep(2)  # 等待串口初始化
-            print(f"Serial port opened: {cfg.SERIAL_PORT}")
-        except Exception as e:
-            print(f"Failed to open serial port: {e}")
-            ser = None
-
-    recent_distances = deque(maxlen=10)
-    non_count = 0
-    raw_writer = None
-    out_writer = None
-    serial_log = None
-
+def _open_serial(resources: ExitStack):
     try:
-        if cfg.SAVE_OUTPUT:
-            raw_writer, out_writer, _, _ = open_video_writers(cfg.SAVE_PATH, cfg.FPS, (cfg.WIDTH, cfg.HEIGHT))
-            print("Video writers opened.")
-            if cfg.SAVE_SERIAL_LOG:
-                serial_log, _ = open_serial_log(cfg.SAVE_PATH)
+        import serial
+        port = serial.Serial(cfg.SERIAL_PORT, cfg.SERIAL_BAUD, timeout=0.1)
+    except Exception as exc:
+        print(f"Failed to open serial port: {exc}")
+        return None
 
+    def close():
+        port.close()
+        print("Serial port closed.")
+
+    resources.callback(close)
+    time.sleep(2)
+    print(f"Serial port opened: {cfg.SERIAL_PORT}")
+    return port
+
+
+def _open_output(resources: ExitStack, fps: float, size: tuple[int, int], *,
+                 log_serial: bool, output_size: tuple[int, int] | None = None):
+    raw_writer = video_writer = serial_log = None
+    if cfg.SAVE_OUTPUT:
+        raw, video, raw_path, video_path = open_video_writers(
+            cfg.SAVE_PATH, fps, size, output_size=output_size or size
+        )
+        resources.callback(raw.release)
+        resources.callback(video.release)
+        if cfg.SAVE_RAW_VIDEO:
+            if not raw.isOpened():
+                raise RuntimeError(f"无法打开原始视频输出: {raw_path}")
+            raw_writer = raw
+        if cfg.SAVE_OUTPUT_VIDEO:
+            if not video.isOpened():
+                raise RuntimeError(f"无法打开标注视频输出: {video_path}")
+            video_writer = video
+        print("Video writers opened.")
+        if log_serial and cfg.SAVE_SERIAL_LOG:
+            serial_log, _ = open_serial_log(cfg.SAVE_PATH)
+            resources.callback(serial_log.close)
+    return StreamOutput(raw_writer, video_writer, cfg.WINDOW_NAME if cfg.SHOW_IMSHOW else None,
+                        cfg.SHOW_FPS), serial_log
+
+
+def _render_frame(packet, result, detector, measurer, controller, visualizer):
+    annotated = result.diagnostic_frame
+    if annotated is None:
+        annotated = (
+            detector.annotate(packet.left, result.detection)
+            if result.tracked else packet.left.copy()
+        )
+    if not result.tracked:
+        controller.on_empty()
+
+    depth_unverified = (
+        controller.policy.depth_runner_enabled and not controller.policy.depth_scale_verified
+    )
+    measurements = []
+    # Classify on the same canvas used for diagnostic masks, in track order.
+    for target in result.tracked:
+        bounds = measurer.bounds(packet, target)
+        if bounds is None:
+            continue
+        label, area = classify_in_roi(annotated, *bounds)
+        measurement = measurer.measure(packet, target, bounds)
+        if measurement is None:
+            continue
+        measurements.append(measurement)
+        smoothed = controller.on_measurement(
+            measurement, is_reflection=measurement.track_id in result.roles
+        )
+        draw_measurement(
+            annotated, measurement, bounds, label, area, result.roles, smoothed,
+            depth_unverified=depth_unverified,
+        )
+
+    if visualizer is not None:
+        visualizer.overlay(annotated, result.tracked, result.roles,
+                           frame_idx=packet.index, t_s=packet.timestamp_s)
+
+    if getattr(cfg, "DEPTH_VIS_ENABLED", True):
+        draw_target_telemetry_hud(
+            annotated, measurements, result.roles, depth_unverified=depth_unverified
+        )
+        if result.depth_frame is not None:
+            annotated = compose_tracking_and_depth(
+                annotated,
+                result.depth_frame,
+                result.tracked,
+                result.roles,
+                side_by_side=bool(getattr(cfg, "DEPTH_VIS_SIDE_BY_SIDE", True)),
+                max_depth_m=float(getattr(cfg, "DEPTH_VIS_MAX_M", 4.0)),
+                track_ms=result.track_ms,
+                total_ms=result.total_ms,
+                depth_unverified=depth_unverified,
+                show_colorbar=bool(getattr(cfg, "DEPTH_VIS_SHOW_COLORBAR", True)),
+                draw_badges_on_left=False,
+            )
+    return annotated
+
+
+def _run_stream(source, process, output, detector, measurer, controller, visualizer, processor):
+    pair_frames = 0
+    pairs: dict[int, int] = {}
+    depth_frames = 0
+    depth_ms_sum = 0.0
+    track_ms_sum = 0.0
+    total_ms_sum = 0.0
+    targets_total = 0
+    targets_depth_ok = 0
+    index = 0
+    try:
         while True:
-            loop_start_time = time.time()
-
-            # 直接读取帧（不使用多线程）
-            ret, frame = cap.read()
-            if not ret:
+            started = time.time()
+            packet = source.read(index)
+            if packet is None:
                 print("Failed to read frame or video ended.")
                 break
-
-            frame = cv2.resize(frame, (cfg.WIDTH * 2, cfg.HEIGHT), interpolation=cv2.INTER_AREA)
-            frame_right = frame[:, : cfg.WIDTH]
-            frame_left = frame[:, cfg.WIDTH :]
-            frame_left = cv2.flip(frame_left, -1)
-            frame_right = cv2.flip(frame_right, -1)
-
-            left_rect, right_rect = depth_estimator.rectify(frame_left, frame_right)
-
-            if cfg.SAVE_OUTPUT and cfg.SAVE_RAW_VIDEO and raw_writer is not None:
-                raw_writer.write(left_rect)
-
-            results = list(model.track(left_rect, persist=True, stream=False, conf=cfg.CONF))
-
-            if not results or results[0].boxes.id is None:
-                non_count += 1
-                if cfg.SEND_ON_EMPTY and non_count % 5 == 0 and ser is not None:
-                    serial_data = "[0.00,0.00,0.00,0.00,0.00,0.00]\r\n"
-                    ser.write(serial_data.encode("utf-8"))
-                    if serial_log is not None:
-                        serial_log.write(f"{time.time():.3f} {serial_data}")
-                if cfg.SAVE_OUTPUT and cfg.SAVE_OUTPUT_VIDEO and out_writer is not None:
-                    out_writer.write(left_rect)
-
-                end_time = time.time()
-                if cfg.SHOW_FPS:
-                    print(f"Total CostTime: {end_time - loop_start_time:.4f}")
-
-                if cfg.SHOW_IMSHOW:
-                    cv2.imshow(cfg.WINDOW_NAME, left_rect)
-                    if cv2.waitKey(1) & 0xFF == ord("q"):
-                        break
-                continue
-
-            annotated_frame = results[0].plot()
-            height, width = left_rect.shape[:2]
-
-            for box in results[0].boxes.data.tolist():
-                x1, y1, x2, y2, _, score, class_id = box
-                x1 = max(0, min(int(x1), width - 1))
-                y1 = max(0, min(int(y1), height - 1))
-                x2 = max(0, min(int(x2), width))
-                y2 = max(0, min(int(y2), height))
-                if x2 - x1 <= 1 or y2 - y1 <= 1:
-                    continue
-                roi = left_rect[y1:y2, x1:x2]
-                roi_right = right_rect[y1:y2, x1:x2]
-
-                label, area = classify_in_roi(annotated_frame, x1, y1, x2, y2)
-
-                local_center = find_black_center(roi)
-
-                if local_center is None:
-                    continue
-                centerpoint = (local_center[0] + x1, local_center[1] + y1)
-
-                disparity_roi = depth_estimator.compute_disparity(roi, roi_right)
-                disp_value = float(disparity_roi[local_center[1], local_center[0]])
-                cam_x, cam_y, dis = depth_estimator.project_to_3d(centerpoint[0], centerpoint[1], disp_value)
-
-                recent_distances.append(dis)
-                smoothed_dis = float(np.mean(recent_distances))
-
-                if 0 < smoothed_dis < cfg.MAX_DEPTH and abs(cam_x) < cfg.MAX_AXIS and abs(cam_y) < cfg.MAX_AXIS:
-                    non_count = 0
-                    cv2.putText(annotated_frame, f"z: {smoothed_dis:.2f}", (20, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                    cv2.putText(annotated_frame, f"cam_x: {cam_x:.2f}", (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                    cv2.putText(annotated_frame, f"cam_y: {cam_y:.2f}", (20, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-
-                    cam_x /= 10.0
-                    cam_y /= 10.0
-                    dis /= 10.0
-                    x_serial = f"{(-cam_x):.2f}"
-                    y_serial = f"{(-cam_y):.2f}"
-                    z_serial = f"{abs(dis):.2f}"
-                    distance_serial = f"{(cam_x * cam_x + cam_y * cam_y + dis * dis) ** 0.5:.2f}"
-                    if ser is not None:
-                        serial_data = f"[{x_serial},{y_serial},{z_serial},{distance_serial},{y_serial},{z_serial}]\r\n"
-                        ser.write(serial_data.encode("utf-8"))
-                        if serial_log is not None:
-                            serial_log.write(f"{time.time():.3f} {serial_data}")
-
-                cv2.putText(annotated_frame, f"x: {centerpoint[0]}", (20, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                cv2.putText(annotated_frame, f"y: {centerpoint[1]}", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 2)
-                cv2.putText(annotated_frame, f"cls:{label} area:{area}", (x1, max(0, y1 - 16)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2,)
-                cv2.circle(annotated_frame, centerpoint, 5, (0, 0, 255), -1)
-
-            if cfg.SHOW_IMSHOW:
-                cv2.imshow(cfg.WINDOW_NAME, annotated_frame)
-            if cfg.SAVE_OUTPUT and cfg.SAVE_OUTPUT_VIDEO and out_writer is not None:
-                out_writer.write(annotated_frame)
-
-            end_time = time.time()
-            if cfg.SHOW_FPS:
-                print(f"Total CostTime: {end_time - loop_start_time:.4f}")
-
-            if cfg.SHOW_IMSHOW:
-                if cv2.waitKey(1) & 0xFF == ord("w"):
-                    cv2.waitKey(0)
+            output.write_raw(packet.left)
+            result = process(packet)
+            if result.roles:
+                pair_frames += 1
+                pairs.update(result.roles)
+            if result.depth_frame is not None:
+                depth_frames += 1
+                depth_ms_sum += result.depth_frame.total_ms
+                track_ms_sum += result.track_ms
+                total_ms_sum += result.total_ms
+            for tgt in result.tracked:
+                targets_total += 1
+                if getattr(tgt, "depth_valid", False):
+                    targets_depth_ok += 1
+            annotated = _render_frame(packet, result, detector, measurer, controller, visualizer)
+            if not output.present(annotated, has_tracks=bool(result.tracked), started=started):
+                break
+            index += 1
     finally:
-        cap.release()
-        if ser is not None:
-            ser.close()
-            print("Serial port closed.")
-        if raw_writer is not None:
-            raw_writer.release()
-        if out_writer is not None:
-            out_writer.release()
-        if serial_log is not None:
-            serial_log.close()
-        cv2.destroyAllWindows()
+        if processor is not None and processor.recognizer.enabled:
+            print("[pipeline] 轨迹运动倒影识别: "
+                  f"frames={pair_frames} pairs={len(pairs)} pairs_map={sorted(pairs.items())} "
+                  f"serial_gated={controller.motion_gated} suppress={processor.suppress} "
+                  f"serial_gate={controller.policy.motion_serial_gate}")
+        if depth_frames > 0:
+            ok_ratio = (targets_depth_ok / targets_total) if targets_total > 0 else 0.0
+            print(
+                "[pipeline] 并行深度估计: "
+                f"frames={depth_frames} backend={getattr(cfg, 'DEPTH_BACKEND', 'liteanystereo')} "
+                f"depth_ms={depth_ms_sum / depth_frames:.1f} "
+                f"track_ms={track_ms_sum / depth_frames:.1f} "
+                f"total_ms={total_ms_sum / depth_frames:.1f} "
+                f"target_depth_ok={targets_depth_ok}/{targets_total} ({ok_ratio:.1%})"
+            )
+
+
+def process_stream():
+    with ExitStack() as resources:
+        resources.callback(cv2.destroyAllWindows)
+        capture = _setup_camera()
+        input_mode = getattr(cfg, "INPUT_MODE", "following_data1")
+        separate = input_mode == "stereo_new"
+        for cap in capture if separate else (capture,):
+            resources.callback(cap.release)
+        size = (cfg.WIDTH, cfg.HEIGHT)
+        stereo_config = load_stereo_config(cfg.CAMERA_YAML, size)
+        estimator = StereoRectifier(stereo_config)
+        source = StereoFrameSource(capture, separate=separate, size=size,
+                                   fallback_fps=float(cfg.FPS), rectify=estimator.rectify)
+        depth_runner = build_depth_runner(input_mode=input_mode, size=size)
+        if depth_runner is not None:
+            resources.callback(depth_runner.close)
+
+        detector, process, processor = _build_processor(source.fps, depth_runner)
+        production = processor is not None
+        visualizer = (build_motion_visualizer(source.fps)
+                      if production and cfg.TRACK_MOTION_VISUALIZATION_ENABLED else None)
+        port = _open_serial(resources) if production and cfg.SERIAL_ENABLED else None
+        side_by_side = (
+            depth_runner is not None
+            and bool(getattr(cfg, "DEPTH_VIS_ENABLED", True))
+            and bool(getattr(cfg, "DEPTH_VIS_SIDE_BY_SIDE", True))
+        )
+        output_size = (size[0] * 2, size[1]) if side_by_side else size
+        output, serial_log = _open_output(
+            resources, source.fps, size, log_serial=production, output_size=output_size
+        )
+        policy = FollowPolicy(cfg.MAX_DEPTH, cfg.MAX_AXIS, depth_runner is not None,
+                              cfg.DEPTH_SCALE_VERIFIED, cfg.DEPTH_GATE_SERIAL,
+                              cfg.TRACK_MOTION_GUARD_SERIAL_GATE, cfg.SEND_ON_EMPTY)
+        controller = FollowController(policy, SerialSink(port, serial_log))
+        _run_stream(source, process, output, detector, TargetMeasurer(estimator, depth_runner),
+                    controller, visualizer, processor)

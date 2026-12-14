@@ -1,0 +1,43 @@
+video: videos/merged_raw.avi
+geometry:
+    mode: replay_approximate
+    image_size: [640, 480]
+    fx: 430.0
+    cx: 319.5
+    tx_m: -0.096
+    disparity_offset_px: -22.0
+    right_affine:
+        - [1.0, 0.0, 0.0]
+        - [0.008644, 1.020140, -48.00486]
+depth:
+    primary:
+        type: liteanystereo
+        role: primary
+        parameters:
+            version: las2
+            model_size: m
+            max_disp: 192
+            shift_px: 24
+            device: auto
+            precision: fp32
+            hf_endpoint: https://hf-mirror.com
+    comparison:
+        foundation_stereo:
+            type: foundation_stereo
+            role: comparison
+            parameters:
+                variant: standard
+                max_disp: 192
+                valid_iters: 32
+                shift_px: 24
+                mixed_precision: true
+                low_memory: false
+                device: auto
+                hf_repo: shriarul5273/FoundationStereo_models
+                hf_endpoint: https://hf-mirror.com
+avoidance:
+    clearance_width_m: 0.40
+    lookahead_m: 1.8
+    roi_start_fraction: 0.20
+    occupancy_threshold: 0.20
+    min_valid_fraction: 0.40

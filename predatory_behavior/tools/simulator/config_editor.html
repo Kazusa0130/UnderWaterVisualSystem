@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>光点群布局配置器 (3D / ROS 坐标系)</title>
+<style>
+  :root {
+    --bg: #14181c; --panel: #1c2228; --line: #2c343c;
+    --text: #cfd8dc; --dim: #7c8a94; --green: #35e065; --warn: #e0a035;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+    display: flex; height: 100vh; overflow: hidden;
+  }
+  #viewWrap { flex: 1; position: relative; min-width: 0; }
+  #cv { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  #modeBar {
+    position: absolute; top: 8px; left: 8px; padding: 6px 10px;
+    background: rgba(20, 24, 28, 0.85); border: 1px solid var(--line);
+    border-radius: 4px; font-size: 12px; pointer-events: none;
+  }
+  #modeBar .edit { color: var(--green); }
+  #side { width: 350px; background: var(--panel); border-left: 1px solid var(--line);
+          display: flex; flex-direction: column; overflow-y: auto; flex-shrink: 0; }
+  .sec { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .sec h2 { margin: 0 0 8px; font-size: 12px; color: var(--dim); font-weight: 600; }
+  .row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
+  .row label { width: 70px; color: var(--dim); flex-shrink: 0; }
+  input[type=number], input[type=text] {
+    width: 100%; min-width: 0; background: #12161a; color: var(--text);
+    border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; font: inherit;
+  }
+  input[type=color] { width: 36px; height: 26px; border: 1px solid var(--line);
+                      border-radius: 4px; background: none; padding: 0; }
+  button {
+    background: #232b33; color: var(--text); border: 1px solid var(--line);
+    border-radius: 4px; padding: 5px 10px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: var(--green); }
+  button.primary { background: #1d3a26; border-color: #2f6b42; color: #9ff0bb; }
+  button.danger:hover { border-color: #d05555; color: #f0a0a0; }
+  #groupList { list-style: none; margin: 0; padding: 0; }
+  #groupList li {
+    padding: 5px 8px; border: 1px solid var(--line); border-radius: 4px;
+    margin-bottom: 4px; cursor: pointer; display: flex; justify-content: space-between;
+  }
+  #groupList li.sel { border-color: var(--green); background: #18251c; }
+  #groupList li .warn { color: var(--warn); }
+  textarea {
+    width: 100%; height: 150px; background: #12161a; color: #9fb3a8; resize: vertical;
+    border: 1px solid var(--line); border-radius: 4px; font: 11px/1.4 Consolas, monospace;
+  }
+  .hint { color: var(--dim); font-size: 11px; }
+  .warnText { color: var(--warn); font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="viewWrap">
+  <canvas id="cv"></canvas>
+  <div id="modeBar"></div>
+</div>
+<div id="side">
+  <div class="sec">
+    <h2>空间与坐标系 (ROS / 右手系)</h2>
+    <div class="hint">
+      长方体 10m(X前) × 10m(Y左) × 5m(Z上)，原点 (0,0,0) 在长方体靠近相机的下角，
+      坐标轴从原点向外延伸（X红 / Y绿 / Z蓝）。相机出发点 (0, 5, 2.5) 朝 +X，
+      停在 x=3（x=5 为 5m 参考面）。悬停长方体内部时显示虚线坐标投影；
+      Shift+滚轮调整取点深度。
+    </div>
+  </div>
+  <div class="sec">
+    <h2>光点群（<span id="grpCount">0</span>）</h2>
+    <ul id="groupList"></ul>
+    <div class="row">
+      <button id="btnFace">正对相机</button>
+      <button id="btnDel" class="danger">删除</button>
+    </div>
+    <div class="hint">放置流程：右键点击长方体内一点进入 edit 模式（该点为群中心）→
+      移动鼠标选择朝向 → 左键确认法向量 → 移动鼠标旋转平面内三角形（鼠标方向即顶点0指向，
+      绕法向右手系取角）→ 左键确认形态。右键 / Esc 取消。</div>
+  </div>
+  <div class="sec" id="editSec" style="display:none">
+    <h2>选中群参数（ROS 坐标）</h2>
+    <div class="row"><label>名称</label><input type="text" id="pName"></div>
+    <div class="row"><label>位置 m</label>
+      <input type="number" id="pX" step="0.05"><input type="number" id="pY" step="0.05"><input type="number" id="pZ" step="0.05"></div>
+    <div class="row"><label>法向量</label>
+      <input type="number" id="pNX" step="0.1"><input type="number" id="pNY" step="0.1"><input type="number" id="pNZ" step="0.1"></div>
+    <div class="row"><label>面内自转°</label><input type="number" id="pSpin" step="5"></div>
+    <div class="row"><label>边长 m</label><input type="number" id="pSide" step="0.05"></div>
+    <div class="row"><label>光点半径</label><input type="number" id="pRad" step="0.01"></div>
+    <div class="row"><label>颜色</label><input type="color" id="pColor"><label style="width:auto">强度</label><input type="number" id="pStr" step="1"></div>
+    <div class="warnText" id="pWarn"></div>
+  </div>
+  <div class="sec">
+    <h2>config JSON（导出为 Blender 世界坐标）</h2>
+    <div class="row">
+      <button id="btnExport" class="primary">导出文件</button>
+      <button id="btnCopy">复制</button>
+      <button id="btnImport">导入</button>
+      <input type="file" id="fileImport" accept=".json" style="display:none">
+    </div>
+    <textarea id="jsonOut" spellcheck="false"></textarea>
+  </div>
+</div>
+<script>
+"use strict";
+// ================= 坐标系约定 =================
+// 编辑器内使用 ROS 右手系: 原点 (0,0,0) 在长方体一角, X 前 / Y 左 / Z 上,
+// 长方体 x∈[0,10], y∈[0,10], z∈[0,5]。相机出发点 (0,5,2.5) 朝 +X。
+// Blender 仿真世界: x∈[-5,5] 右, y∈[-5,5] 纵深(相机从 -5 到 -2), z∈[-2.5,2.5] 上。
+//   ros -> blender:  b = (5 - y, x - 5, z - 2.5)
+//   blender -> ros:  r = (by + 5, 5 - bx, bz + 2.5)
+//   向量(法向):      v_b = (-vy, vx, vz), v_r = (vby, -vbx, vbz)
+const B = { x: [0, 10], y: [0, 10], z: [0, 5] };
+const CENTER = [5, 5, 2.5];
+const CAM = [0, 5, 2.5];                 // 出发点 (ROS)
+const CAM_STOP_X = 3;                    // 停止位置 x (距参考面 x=5 为 2m)
+const DFLT = { side: 0.5, spot_radius: 0.06, color: [0.05, 1.0, 0.15], strength: 20.0 };
+
+const rosToB = p => [5 - p[1], p[0] - 5, p[2] - 2.5];
+const bToRos = p => [p[1] + 5, 5 - p[0], p[2] + 2.5];
+const nRosToB = v => [-v[1], v[0], v[2]];
+const nBToRos = v => [v[1], -v[0], v[2]];
+
+// ================= 数学 =================
+const rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
+const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+const cross = (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const norm = v => { const l = Math.hypot(...v) || 1; return [v[0]/l, v[1]/l, v[2]/l]; };
+const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+const add = (a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]];
+const scl = (a, s) => [a[0]*s, a[1]*s, a[2]*s];
+function eulerToMat([rx, ry, rz]) {           // Blender Euler XYZ: R = Rz·Ry·Rx
+  const [cx, sx] = [Math.cos(rad(rx)), Math.sin(rad(rx))];
+  const [cy, sy] = [Math.cos(rad(ry)), Math.sin(rad(ry))];
+  const [cz, sz] = [Math.cos(rad(rz)), Math.sin(rad(rz))];
+  return [
+    [cz*cy, cz*sy*sx - sz*cx, cz*sy*cx + sz*sx],
+    [sz*cy, sz*sy*sx + cz*cx, sz*sy*cx - cz*sx],
+    [-sy,   cy*sx,            cy*cx],
+  ];
+}
+const applyM = (m, v) => [
+  m[0][0]*v[0] + m[0][1]*v[1] + m[0][2]*v[2],
+  m[1][0]*v[0] + m[1][1]*v[1] + m[1][2]*v[2],
+  m[2][0]*v[0] + m[2][1]*v[1] + m[2][2]*v[2]];
+// 法向(ROS, 右手系) -> Blender rpy_deg (rz 恒 0; 面内自转由 spin_deg 承担)
+function rpyFromNormalRos(nr) {
+  const nb = nRosToB(nr);
+  const rx = Math.asin(Math.max(-1, Math.min(1, -nb[1])));
+  const ry = Math.abs(Math.cos(rx)) > 1e-6 ? Math.atan2(nb[0], nb[2]) : 0;
+  return [+deg(rx).toFixed(2), +deg(ry).toFixed(2), 0];
+}
+// 群三角形顶点 (与 Blender 脚本同一公式), 返回 ROS 坐标
+function triVertsRos(g) {
+  const cb = rosToB(g.center);
+  const m = eulerToMat(g.rpy_deg), r = g.side / Math.sqrt(3);
+  return [0, 1, 2].map(k => {
+    const a = rad(90 + (g.spin_deg || 0) + 120 * k);
+    const l = applyM(m, [r * Math.cos(a), r * Math.sin(a), 0]);
+    return bToRos([cb[0] + l[0], cb[1] + l[1], cb[2] + l[2]]);
+  });
+}
+
+// ================= 3D 轨道相机 =================
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+let camYaw = -2.35, camPitch = 0.42, camDist = 24;
+const FOV = rad(55);
+function camState() {
+  const w = cv.clientWidth, h = cv.clientHeight;
+  const eye = add(CENTER, [camDist * Math.cos(camPitch) * Math.cos(camYaw),
+                           camDist * Math.cos(camPitch) * Math.sin(camYaw),
+                           camDist * Math.sin(camPitch)]);
+  const fwd = norm(sub(CENTER, eye));
+  const right = norm(cross(fwd, [0, 0, 1]));
+  const up = cross(right, fwd);
+  return { eye, fwd, right, up, f: (h / 2) / Math.tan(FOV / 2), w, h };
+}
+function project(p, cs) {
+  const v = sub(p, cs.eye);
+  const z = dot(v, cs.fwd);
+  if (z < 0.1) return null;
+  return [cs.w / 2 + dot(v, cs.right) * cs.f / z,
+          cs.h / 2 - dot(v, cs.up) * cs.f / z];
+}
+function rayFromPixel(px, py, cs) {
+  const nx = (px - cs.w / 2) / cs.f, ny = (cs.h / 2 - py) / cs.f;
+  return norm(add(cs.fwd, add(scl(cs.right, nx), scl(cs.up, ny))));
+}
+// 射线与长方体求交 (slab), 返回 [t0, t1] 或 null
+function rayBox(ro, rd) {
+  let t0 = -1e9, t1 = 1e9;
+  const mins = [B.x[0], B.y[0], B.z[0]], maxs = [B.x[1], B.y[1], B.z[1]];
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(rd[i]) < 1e-9) {
+      if (ro[i] < mins[i] || ro[i] > maxs[i]) return null;
+    } else {
+      let ta = (mins[i] - ro[i]) / rd[i], tb = (maxs[i] - ro[i]) / rd[i];
+      if (ta > tb) [ta, tb] = [tb, ta];
+      t0 = Math.max(t0, ta); t1 = Math.min(t1, tb);
+      if (t0 > t1) return null;
+    }
+  }
+  return t1 > 0 ? [Math.max(t0, 0), t1] : null;
+}
+
+// ================= 状态 =================
+let groups = [], selId = null, nextId = 1;
+let mode = "view";               // "view" | "edit_normal" | "edit_spin"
+let pendingCenter = null;        // edit 模式: 已确认的群中心 (ROS)
+let pendingNormal = null;        // edit_spin 模式: 已确认的法向 (ROS)
+let mouse = { x: 0, y: 0, inside: false };
+let depthFrac = 0.5;             // 取点深度 (射线入射点->出射点)
+let hoverP = null;               // 当前鼠标对应的长方体内点 (ROS)
+
+// ================= 绘制 =================
+function line2d(a, b, color, dash = [], width = 1) {
+  if (!a || !b) return;
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash);
+  ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+  ctx.setLineDash([]);
+}
+function dot2d(p, r, color) {
+  if (!p) return;
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(p[0], p[1], r, 0, 7); ctx.fill();
+}
+function text2d(p, s, color) {
+  if (!p) return;
+  ctx.fillStyle = color; ctx.font = "11px Consolas, monospace";
+  ctx.fillText(s, p[0] + 5, p[1] - 5);
+}
+function draw(cs) {
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== cv.clientWidth * dpr || cv.height !== cv.clientHeight * dpr) {
+    cv.width = cv.clientWidth * dpr; cv.height = cv.clientHeight * dpr;
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cs.w, cs.h);
+  const P = p => project(p, cs);
+
+  // ---- ROS 坐标轴 (从原点向外延伸, X红 Y绿 Z蓝)
+  const O = [0, 0, 0];
+  const axes = [[[11.5, 0, 0], "#d05555", "X"], [[0, 11.5, 0], "#35e065", "Y"], [[0, 0, 6.5], "#58a6d8", "Z"]];
+  for (const [tip, col, lb] of axes) {
+    line2d(P(O), P(tip), col, [], 1.6);
+    text2d(P(tip), lb, col);
+  }
+  // ---- 长方体 12 边
+  const c8 = [];
+  for (const x of [0, 10]) for (const y of [0, 10]) for (const z of [0, 5]) c8.push([x, y, z]);
+  const edges = [[0,1],[0,2],[0,4],[1,3],[1,5],[2,3],[2,6],[3,7],[4,5],[4,6],[5,7],[6,7]];
+  for (const [i, j] of edges) line2d(P(c8[i]), P(c8[j]), "#3a4650");
+  // 参考面 x=5 虚线框
+  const rf = [[5,0,0],[5,10,0],[5,10,5],[5,0,5],[5,0,0]];
+  for (let i = 0; i < 4; i++) line2d(P(rf[i]), P(rf[i+1]), "#4c3b2a", [4, 4]);
+
+  // ---- 相机出发点标记 + 视场边界射线
+  const cp = P(CAM);
+  dot2d(cp, 5, "#58a6d8"); text2d(cp, "CAM (0,5,2.5)", "#58a6d8");
+  for (const d of [[1,1,0],[1,-1,0],[1,0,1],[1,0,-1]]) {
+    const hit = rayBox(CAM, norm(d));
+    if (hit) line2d(cp, P(add(CAM, scl(norm(d), hit[1]))), "#3b4c5c", [6, 4]);
+  }
+  dot2d(P([CAM_STOP_X, 5, 2.5]), 3, "#7c8a94");
+
+  // ---- 光点群
+  for (const g of groups) {
+    const sel = g.id === selId;
+    const verts = triVertsRos(g).map(P);
+    const ctr = P(g.center);
+    ctx.strokeStyle = sel ? "#35e065" : "#1f7a40"; ctx.lineWidth = sel ? 1.8 : 1.1;
+    if (verts.every(Boolean)) {
+      ctx.beginPath();
+      verts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+      ctx.closePath(); ctx.stroke();
+    }
+    for (const p of verts) dot2d(p, sel ? 4.5 : 3.5, sel ? "#7dffa3" : "#35e065");
+    // 法向箭头 (ROS)
+    const n = norm(g.normal);
+    line2d(ctr, P(add(g.center, scl(n, 0.9))), "#58a6d8", [], 1.6);
+    dot2d(P(add(g.center, scl(n, 0.9))), 2.5, "#58a6d8");
+    text2d(ctr, g.name, sel ? "#b9f6ca" : "#7c8a94");
+  }
+
+  // ---- edit 模式: 待定中心 + 法向箭头 / 面内旋转预览
+  if (mode !== "view" && pendingCenter) {
+    const c = P(pendingCenter);
+    if (c) {
+      ctx.strokeStyle = "#e0a035"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.moveTo(c[0]-7, c[1]); ctx.lineTo(c[0]+7, c[1]);
+      ctx.moveTo(c[0], c[1]-7); ctx.lineTo(c[0], c[1]+7); ctx.stroke();
+    }
+    if (mode === "edit_normal") {
+      if (hoverP && sub(hoverP, pendingCenter).some(v => Math.abs(v) > 0.02)) {
+        const n = norm(sub(hoverP, pendingCenter));
+        line2d(c, P(add(pendingCenter, scl(n, 1.4))), "#e0a035", [], 2);
+        dot2d(P(add(pendingCenter, scl(n, 1.4))), 3.5, "#e0a035");
+        text2d(P(add(pendingCenter, scl(n, 1.4))),
+               "n=(" + n.map(v => v.toFixed(2)).join(", ") + ")", "#e0a035");
+      }
+    } else if (mode === "edit_spin" && pendingNormal) {
+      // 已固定法向
+      line2d(c, P(add(pendingCenter, scl(pendingNormal, 1.0))), "#58a6d8", [], 1.6);
+      const spin = spinFromHover();
+      const m0 = eulerToMat(rpyFromNormalRos(pendingNormal));
+      const u0 = nBToRos(applyM(m0, [0, 1, 0]));   // spin=0 顶点0 方向
+      const u1 = nBToRos(applyM(m0, [1, 0, 0]));   // 平面内另一轴
+      const rCirc = DFLT.side / Math.sqrt(3);
+      // 平面参考盘 (半透明)
+      const qc = [add(add(pendingCenter, scl(u0, rCirc * 1.3)), scl(u1, rCirc * 1.3)),
+                  add(add(pendingCenter, scl(u0, rCirc * 1.3)), scl(u1, -rCirc * 1.3)),
+                  add(add(pendingCenter, scl(u0, -rCirc * 1.3)), scl(u1, -rCirc * 1.3)),
+                  add(add(pendingCenter, scl(u0, -rCirc * 1.3)), scl(u1, rCirc * 1.3))].map(P);
+      if (qc.every(Boolean)) {
+        ctx.fillStyle = "rgba(224,160,53,0.07)";
+        ctx.beginPath();
+        qc.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+        ctx.closePath(); ctx.fill();
+      }
+      // 外接圆轨道
+      ctx.strokeStyle = "rgba(224,160,53,0.45)"; ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let i = 0; i <= 48; i++) {
+        const t = i / 48 * 2 * Math.PI;
+        const p = P(add(pendingCenter,
+          add(scl(u1, Math.cos(t) * rCirc), scl(u0, Math.sin(t) * rCirc))));
+        if (p) i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]);
+      }
+      ctx.stroke();
+      // spin=0 基准方向 (虚线)
+      line2d(c, P(add(pendingCenter, scl(u0, rCirc * 1.25))), "#7c8a94", [4, 3]);
+      text2d(P(add(pendingCenter, scl(u0, rCirc * 1.3))), "0°", "#7c8a94");
+      // 当前鼠标方向径向线 (Rodrigues: u0 绕法向旋转 spin)
+      const curDir = add(pendingCenter,
+        add(scl(u0, Math.cos(rad(spin)) * rCirc), scl(cross(pendingNormal, u0), Math.sin(rad(spin)) * rCirc)));
+      line2d(c, P(curDir), "#e0a035", [], 1.4);
+      // 圆心角弧线 (u0 -> 当前方向)
+      ctx.strokeStyle = "#e0a035"; ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      const steps = Math.max(2, Math.round(Math.abs(spin) / 6));
+      for (let i = 0; i <= steps; i++) {
+        const t = rad(spin * i / steps);
+        const p = P(add(pendingCenter,
+          add(scl(u0, Math.cos(t) * rCirc * 0.7),
+              scl(cross(pendingNormal, u0), Math.sin(t) * rCirc * 0.7))));
+        if (p) i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]);
+      }
+      ctx.stroke();
+      const midT = rad(spin / 2);
+      const arcMid = P(add(pendingCenter,
+        add(scl(u0, Math.cos(midT) * rCirc * 0.85),
+            scl(cross(pendingNormal, u0), Math.sin(midT) * rCirc * 0.85))));
+      text2d(arcMid, spin.toFixed(1) + "°", "#e0a035");
+      // 实时三角形预览 (当前悬停 spin)
+      const preview = { center: pendingCenter, rpy_deg: rpyFromNormalRos(pendingNormal),
+                        spin_deg: spin, side: DFLT.side };
+      const verts = triVertsRos(preview).map(P);
+      ctx.strokeStyle = "#e0a035"; ctx.lineWidth = 1.6;
+      if (verts.every(Boolean)) {
+        ctx.beginPath();
+        verts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]));
+        ctx.closePath(); ctx.stroke();
+      }
+      for (const p of verts) dot2d(p, 4, "#e0a035");
+      dot2d(verts[0], 6, "rgba(224,160,53,0.35)");   // 顶点0 高亮
+      text2d(c ? [c[0] + 10, c[1] + 22] : null, "spin=" + spin.toFixed(1) + "°", "#e0a035");
+    }
+  }
+
+  // ---- 悬停点: 虚线投影到坐标轴
+  if (hoverP) {
+    const hp = P(hoverP);
+    dot2d(hp, 3, "#e0e6ea");
+    const feet = [[[hoverP[0], 0, 0], "#d05555"], [[0, hoverP[1], 0], "#35e065"], [[0, 0, hoverP[2]], "#58a6d8"]];
+    for (const [foot, col] of feet) {
+      const fp = P(foot);
+      line2d(hp, fp, col, [3, 3]);
+      if (fp) {  // 轴上刻度小竖线
+        ctx.strokeStyle = col; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(fp[0], fp[1] - 4); ctx.lineTo(fp[0], fp[1] + 4); ctx.stroke();
+      }
+    }
+    text2d([mouse.x + 12, mouse.y + 4],
+           "(" + hoverP.map(v => v.toFixed(2)).join(", ") + ")", "#e0e6ea");
+  }
+
+  // ---- 模式栏
+  document.getElementById("modeBar").innerHTML = mode === "view"
+    ? "<b>VIEW</b> 模式: 左键拖拽旋转 | 滚轮缩放 | 右键长方体内一点 = 放置光点群"
+    : mode === "edit_normal"
+      ? "<b class='edit'>EDIT-法向</b>: 移动鼠标选择法向 | 左键确认 | 右键 / Esc 取消"
+      : "<b class='edit'>EDIT-旋转</b>: 移动鼠标旋转平面内三角形 (顶点0 指向鼠标) | 左键确认形态 | 右键 / Esc 取消";
+}
+function redraw() { draw(camState()); refreshList(); refreshJSON(); }
+
+// ================= 鼠标交互 =================
+function updateHover() {
+  const r = cv.getBoundingClientRect();
+  const cs = camState();
+  const rd = rayFromPixel(mouse.x - r.left, mouse.y - r.top, cs);
+  const hit = rayBox(cs.eye, rd);
+  hoverP = hit ? add(cs.eye, scl(rd, hit[0] + depthFrac * (hit[1] - hit[0]))) : null;
+  // 浮点钳制
+  if (hoverP) hoverP = [Math.min(10, Math.max(0, hoverP[0])),
+                        Math.min(10, Math.max(0, hoverP[1])),
+                        Math.min(5, Math.max(0, hoverP[2]))];
+}
+let orbiting = false, downPos = null;
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("mousedown", e => {
+  const r = cv.getBoundingClientRect();
+  mouse = { x: e.clientX, y: e.clientY, inside: true };
+  updateHover();
+  if (e.button === 0) {
+    if (mode === "view") { orbiting = true; downPos = [e.clientX, e.clientY]; }
+    else if (mode === "edit_normal" && pendingCenter && hoverP) {
+      const n = sub(hoverP, pendingCenter);
+      if (Math.hypot(...n) > 0.05) {           // 确认法向 -> 进入面内旋转阶段
+        pendingNormal = norm(n); mode = "edit_spin";
+      }
+    } else if (mode === "edit_spin" && pendingNormal && hoverP) {
+      confirmGroup(pendingNormal, spinFromHover());  // 确认面内旋转 -> 完成放置
+    }
+  } else if (e.button === 2) {
+    if (mode === "view" && hoverP) {   // 右键进入 edit, 当前点为群中心
+      mode = "edit_normal"; pendingCenter = hoverP.slice(); pendingNormal = null;
+    } else {                           // 右键取消放置
+      mode = "view"; pendingCenter = null; pendingNormal = null;
+    }
+  }
+  redraw();
+});
+cv.addEventListener("mousemove", e => {
+  const r = cv.getBoundingClientRect();
+  if (orbiting && mode === "view") {
+    camYaw -= (e.clientX - downPos[0]) * 0.006;
+    camPitch = Math.max(-1.45, Math.min(1.45, camPitch + (e.clientY - downPos[1]) * 0.006));
+    downPos = [e.clientX, e.clientY];
+  }
+  mouse = { x: e.clientX, y: e.clientY, inside: true };
+  updateHover(); redraw();
+});
+window.addEventListener("mouseup", () => orbiting = false);
+cv.addEventListener("mouseleave", () => { hoverP = null; mouse.inside = false; redraw(); });
+cv.addEventListener("wheel", e => {
+  e.preventDefault();
+  if (e.shiftKey) depthFrac = Math.max(0.05, Math.min(0.95, depthFrac + Math.sign(e.deltaY) * 0.05));
+  else camDist = Math.max(8, Math.min(60, camDist * (e.deltaY > 0 ? 1.1 : 0.9)));
+  updateHover(); redraw();
+}, { passive: false });
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && mode !== "view") {
+    mode = "view"; pendingCenter = null; pendingNormal = null; redraw();
+  }
+});
+window.addEventListener("resize", redraw);
+
+// ================= 数据操作 =================
+// 悬停点 -> 面内自转角: 把 Q 投影到三角形平面,
+// 取 u0 (spin=0 时顶点0 方向) 到投影向量绕法向的有向角 (右手系)
+function spinFromHover() {
+  const m = eulerToMat(rpyFromNormalRos(pendingNormal));
+  const u0 = nBToRos(applyM(m, [0, 1, 0]));      // spin=0 顶点0 方向 (ROS)
+  const n = pendingNormal;
+  let w = sub(hoverP, pendingCenter);
+  w = sub(w, scl(n, dot(w, n)));                  // 投影到平面
+  if (Math.hypot(...w) < 1e-6) return 0;
+  w = norm(w);
+  return +deg(Math.atan2(dot(cross(u0, w), n), dot(u0, w))).toFixed(1);
+}
+function confirmGroup(normalRos, spinDeg) {
+  const g = {
+    id: nextId++, name: "group_" + (nextId - 2),
+    center: pendingCenter.map(v => +v.toFixed(3)),
+    normal: normalRos.map(v => +v.toFixed(4)),
+    rpy_deg: rpyFromNormalRos(normalRos),
+    spin_deg: spinDeg, ...structuredClone(DFLT),
+  };
+  groups.push(g); selId = g.id;
+  mode = "view"; pendingCenter = null; pendingNormal = null;
+  syncPanel(); redraw();
+}
+function sel() { return groups.find(g => g.id === selId); }
+function setNormal(g, n) {
+  g.normal = norm(n).map(v => +v.toFixed(4));
+  g.rpy_deg = rpyFromNormalRos(g.normal);
+}
+document.getElementById("btnFace").onclick = () => {
+  const g = sel(); if (!g) return;
+  setNormal(g, [-1, 0, 0]); syncPanel(); redraw();   // 相机朝 +X, 正对相机 = 法向 -X
+};
+document.getElementById("btnDel").onclick = () => {
+  groups = groups.filter(g => g.id !== selId); selId = null; syncPanel(); redraw();
+};
+
+// ================= 面板 =================
+const P2 = id => document.getElementById(id);
+const hexToRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+const rgbToHex = c => "#" + c.map(v => Math.round(v * 255).toString(16).padStart(2, "0")).join("");
+function fovWarn(g) {
+  const cb = rosToB(g.center);
+  const dy = cb[1] + 2;
+  return deg(Math.atan2(Math.hypot(cb[0], cb[2]), Math.max(dy, 0.1))) > 42;
+}
+function syncPanel() {
+  const g = sel();
+  P2("editSec").style.display = g ? "" : "none";
+  if (!g) return;
+  P2("pName").value = g.name;
+  [P2("pX"), P2("pY"), P2("pZ")].forEach((el, i) => el.value = g.center[i]);
+  [P2("pNX"), P2("pNY"), P2("pNZ")].forEach((el, i) => el.value = g.normal[i]);
+  P2("pSpin").value = g.spin_deg;
+  P2("pSide").value = g.side; P2("pRad").value = g.spot_radius;
+  P2("pColor").value = rgbToHex(g.color); P2("pStr").value = g.strength;
+  P2("pWarn").textContent = fovWarn(g) ? "⚠ 该群在 2m 停止位置可能超出视场" : "";
+}
+const bind = (id, fn) => P2(id).addEventListener("input", e => { const g = sel(); if (g) { fn(g, e.target); redraw(); } });
+bind("pName", (g, t) => g.name = t.value);
+bind("pX", (g, t) => g.center[0] = +t.value); bind("pY", (g, t) => g.center[1] = +t.value);
+bind("pZ", (g, t) => g.center[2] = +t.value);
+bind("pNX", (g, t) => setNormal(g, [+t.value, g.normal[1], g.normal[2]]));
+bind("pNY", (g, t) => setNormal(g, [g.normal[0], +t.value, g.normal[2]]));
+bind("pNZ", (g, t) => setNormal(g, [g.normal[0], g.normal[1], +t.value]));
+bind("pSpin", (g, t) => g.spin_deg = +t.value);
+bind("pSide", (g, t) => g.side = +t.value); bind("pRad", (g, t) => g.spot_radius = +t.value);
+bind("pColor", (g, t) => g.color = hexToRgb(t.value).map(v => +v.toFixed(3)));
+bind("pStr", (g, t) => g.strength = +t.value);
+
+// ================= 列表 / JSON =================
+function refreshList() {
+  const ul = P2("groupList"); ul.innerHTML = "";
+  P2("grpCount").textContent = groups.length;
+  for (const g of groups) {
+    const li = document.createElement("li");
+    if (g.id === selId) li.className = "sel";
+    li.innerHTML = `<span>${g.name}</span><span>(${g.center.join(", ")})` +
+      (fovWarn(g) ? ' <span class="warn">⚠</span>' : "") + "</span>";
+    li.onclick = () => { selId = g.id; syncPanel(); redraw(); };
+    ul.appendChild(li);
+  }
+}
+function toConfig() {   // 导出为 Blender 世界坐标 + rpy_deg + spin_deg
+  return {
+    defaults: structuredClone(DFLT),
+    groups: groups.map(g => ({
+      name: g.name,
+      center: rosToB(g.center).map(v => +v.toFixed(3)),
+      rpy_deg: g.rpy_deg, spin_deg: g.spin_deg,
+      side: g.side, spot_radius: g.spot_radius, color: g.color, strength: g.strength,
+    })),
+  };
+}
+function refreshJSON() { P2("jsonOut").value = JSON.stringify(toConfig(), null, 2); }
+P2("btnExport").onclick = () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([P2("jsonOut").value], { type: "application/json" }));
+  a.download = "groups_config.json"; a.click();
+};
+P2("btnCopy").onclick = () => navigator.clipboard.writeText(P2("jsonOut").value);
+P2("btnImport").onclick = () => P2("fileImport").click();
+P2("fileImport").addEventListener("change", e => {
+  const f = e.target.files[0]; if (!f) return;
+  const rd = new FileReader();
+  rd.onload = () => {
+    try {
+      const cfg = JSON.parse(rd.result);
+      const d = { ...DFLT, ...(cfg.defaults || {}) };
+      groups = (cfg.groups || []).map(g => {
+        const m = eulerToMat(g.rpy_deg || [90, 0, 0]);
+        const normalRos = nBToRos(applyM(m, [0, 0, 1]));   // 由 rpy 还原法向
+        return {
+          id: nextId++, name: g.name || "group",
+          center: bToRos(g.center).map(v => +v.toFixed(3)),
+          normal: normalRos.map(v => +v.toFixed(4)),
+          rpy_deg: rpyFromNormalRos(normalRos),
+          spin_deg: g.spin_deg ?? (g.rpy_deg ? g.rpy_deg[2] : 0),
+          side: g.side ?? d.side, spot_radius: g.spot_radius ?? d.spot_radius,
+          color: g.color ?? d.color, strength: g.strength ?? d.strength,
+        };
+      });
+      selId = null; syncPanel(); redraw();
+    } catch (err) { alert("JSON 解析失败: " + err.message); }
+  };
+  rd.readAsText(f);
+});
+
+// ================= 初始示例 (ROS 坐标) =================
+function seed(center, normal, spin = 0) {
+  pendingCenter = center;
+  const n = norm(normal);
+  const g = {
+    id: nextId++, name: "group_" + (nextId - 2),
+    center: center.slice(), normal: n.map(v => +v.toFixed(4)),
+    rpy_deg: rpyFromNormalRos(n), spin_deg: spin, ...structuredClone(DFLT),
+  };
+  groups.push(g);
+  pendingCenter = null;
+}
+seed([5.3, 6.5, 2.85], [-0.94, 0.24, 0.24], 20);    // 左群(Blender x=-1.5)
+seed([4.75, 5.0, 2.45], [-1, 0, 0]);                 // 中群, 正对相机
+seed([5.15, 3.5, 2.1], [-0.85, -0.30, -0.42], 65);   // 右群(Blender x=+1.5)
+selId = null; syncPanel(); redraw();
+</script>
+</body>
+</html>

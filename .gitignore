@@ -5,17 +5,26 @@ build/
 dist/
 wheels/
 .claude/
+.pytest_cache/
+.ruff_cache/
+.zcode/
+.vscode/
 *.egg-info
 uv.lock
 
 # Virtual environments
 .venv
 
-# video
+# Video, datasets & media artifacts
 *.avi
 *.mp4
+*.mp4v
+*.rrd
+*.blend1
 *.txt
 *.csv
+*/datasets/
+*/videos/
 
 # Algorithm Test code
 Dev/
@@ -27,4 +36,9 @@ AGENTS.md
 *.ps1
 .DS_Store
 
-./lateral_docking/outputs/*
+*/outputs/
+*/report/
+*/dev/
+*/temp/
+*/results/
+*/simulator/out/

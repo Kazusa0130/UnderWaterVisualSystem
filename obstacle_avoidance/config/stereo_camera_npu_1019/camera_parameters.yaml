@@ -1,0 +1,51 @@
+# Stereo camera parameters extracted from calibrationSession.mat.
+# Image size: 640 x 480; translation units: millimeters.
+# Camera 1 -> Left; Camera 2 -> Right (as numbered in MATLAB).
+# CameraMatrix principal points shifted by -1 for OpenCV pixel coordinates.
+# rectification_matrix/projection_matrix: cv2.stereoRectify(alpha=0, CALIB_ZERO_DISPARITY).
+# RotationMatrix preserves MATLAB RotationOfCamera2 (row-vector convention).
+# For OpenCV stereo geometry, R = transpose(RotationMatrix), T = TranslationVector.
+Left:
+    CameraMatrix:
+        rows: 3
+        cols: 3
+        data: [426.958574757, 0, 180.045811855, 0, 425.676667419, 217.124235471, 0, 0, 1]
+    distortion_model: plumb_bob
+    distortion_coefficients:
+        rows: 1
+        cols: 5
+        data: [-0.210094986916, 0.0687143742904, 0, 0, 0]
+    rectification_matrix:
+        rows: 3
+        cols: 3
+        data: [0.999296429791, 0.00246320422988, 0.0374242973501, -0.00212351522088, 0.999956214283, -0.00911373685111, -0.0374451076956, 0.00902785363232, 0.999257905532]
+    projection_matrix:
+        rows: 3
+        cols: 4
+        data: [504.107071318, 0, 198.766651154, 0, 0, 504.107071318, 205.994220734, 0, 0, 0, 1, 0]
+Right:
+    CameraMatrix:
+        rows: 3
+        cols: 3
+        data: [428.653619922, 0, 294.686522956, 0, 431.183788419, 202.362324585, 0, 0, 1]
+    distortion_model: plumb_bob
+    distortion_coefficients:
+        rows: 1
+        cols: 5
+        data: [-0.244970491379, 0.125720340915, 0, 0, 0]
+    rectification_matrix:
+        rows: 3
+        cols: 3
+        data: [0.999790839406, 0.0019225982464, 0.020361263633, -0.00210725412211, 0.999956814794, 0.00905141018292, -0.0203429821023, -0.00909242334131, 0.999751714636]
+    projection_matrix:
+        rows: 3
+        cols: 4
+        data: [504.107071318, 0, 198.766651154, 48378.4275642, 0, 504.107071318, 205.994220734, 0, 0, 0, 1, 0]
+RotationMatrix:
+    rows: 3
+    cols: 3
+    data: [0.999853636297, 0.000138288818346, -0.0171080933762, 0.000171873705273, 0.999835681654, 0.0181267799595, 0.0171077889335, -0.0181270672883, 0.999689318233]
+TranslationVector:
+    rows: 3
+    cols: 1
+    data: [95.9484828831, 0.184508976943, 1.95404106356]

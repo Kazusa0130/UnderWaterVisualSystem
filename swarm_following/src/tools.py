@@ -22,7 +22,7 @@ def count_files_in_directory(directory_path: str):
     return raw_count, out_count
 
 
-def open_video_writers(directory_path: str, fps: float, size: tuple):
+def open_video_writers(directory_path: str, fps: float, size: tuple, output_size: tuple | None = None):
     ensure_save_dirs(directory_path)
     raw_count, out_count = count_files_in_directory(directory_path)
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
@@ -30,7 +30,7 @@ def open_video_writers(directory_path: str, fps: float, size: tuple):
     print(raw_path)
     out_path = directory_path + f"output_data/output_{out_count}.mp4"
     raw_writer = cv2.VideoWriter(raw_path, fourcc, fps, size)
-    out_writer = cv2.VideoWriter(out_path, fourcc, fps, size)
+    out_writer = cv2.VideoWriter(out_path, fourcc, fps, output_size or size)
     return raw_writer, out_writer, raw_path, out_path
 
 

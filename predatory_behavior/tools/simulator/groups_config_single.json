@@ -1,0 +1,17 @@
+{
+  "comment": "单光点群布局 (正对相机标准构型); 世界系 y~0 为 5m 参考面, rpy_deg=(90,0,0) 时标记平面正对相机, spin_deg=0 为正立构型",
+  "defaults": {
+    "scale": 1.0,
+    "spot_radius": 0.06,
+    "color": [0.05, 1.0, 0.15],
+    "strength": 20.0
+  },
+  "groups": [
+    {
+      "name": "single_facing_camera",
+      "center": [0.0, -0.25, -0.05],
+      "rpy_deg": [90.0, 0.0, 0.0],
+      "spin_deg": 0.0
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "defaults": {
+    "side": 0.5,
+    "spot_radius": 0.06,
+    "color": [0.05, 1.0, 0.15],
+    "strength": 20.0
+  },
+  "groups": [
+    {
+      "name": "group_0",
+      "center": [-1.5, 0.3, 0.35],
+      "rpy_deg": [70.15, -45.0, 0.0],
+      "spin_deg": 20,
+      "side": 0.5,
+      "spot_radius": 0.06,
+      "color": [0.05, 1.0, 0.15],
+      "strength": 20.0
+    },
+    {
+      "name": "group_1",
+      "center": [0.0, -0.25, -0.05],
+      "rpy_deg": [90.0, 0.0, 0.0],
+      "spin_deg": 0,
+      "side": 0.5,
+      "spot_radius": 0.06,
+      "color": [0.05, 1.0, 0.15],
+      "strength": 20.0
+    },
+    {
+      "name": "group_2",
+      "center": [1.5, 0.15, -0.4],
+      "rpy_deg": [58.73, 144.46, 0.0],
+      "spin_deg": 65,
+      "side": 0.5,
+      "spot_radius": 0.06,
+      "color": [0.05, 1.0, 0.15],
+      "strength": 20.0
+    }
+  ]
+}

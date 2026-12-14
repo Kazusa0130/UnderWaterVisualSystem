@@ -1,0 +1,28 @@
+{
+  "comment": "光点群布局配置: 世界系 y≈0 为 5m 参考面(相机从 y=-5 走到 y=-2, 朝 +Y 看); rpy_deg 为欧拉角 XYZ(度), (90,0,0) 时三角形平面正对相机, 第三个分量为面内自转; 每群可覆盖 defaults 中的 side/spot_radius/color/strength",
+  "defaults": {
+    "side": 0.5,
+    "spot_radius": 0.06,
+    "color": [0.05, 1.0, 0.15],
+    "strength": 20.0
+  },
+  "groups": [
+    {
+      "name": "left",
+      "center": [-1.5, 0.30, 0.35],
+      "rpy_deg": [68.0, 14.0, 0.0],
+      "spin_deg": 20.0
+    },
+    {
+      "name": "middle_facing_camera",
+      "center": [0.0, -0.25, -0.05],
+      "rpy_deg": [90.0, 0.0, 0.0]
+    },
+    {
+      "name": "right",
+      "center": [1.5, 0.15, -0.40],
+      "rpy_deg": [108.0, -18.0, 0.0],
+      "spin_deg": 65.0
+    }
+  ]
+}
